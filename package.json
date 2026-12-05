@@ -27,11 +27,11 @@
         "bundle:size": "bun run build && bun scripts/measure-bundles.mjs --package-root packages/better-notif"
     },
     "devDependencies": {
-        "@better-auth/core": "1.7.0",
+        "@better-auth/core": "1.7.29",
         "@types/node": "^26.6.3",
         "@types/react": "^19.2.0",
         "@types/react-dom": "^19.2.0",
-        "better-auth": "1.7.0",
+        "better-auth": "1.7.29",
         "knip": "^6.38.0",
         "pkg-pr-new": "^0.0.88",
         "react": "^19.2.0",
