@@ -11,6 +11,8 @@ function isSafeHref(value: string) {
     if (value.startsWith('/')) return !value.startsWith('//')
     if (!/^https?:\/\//iu.test(value)) return false
     try {
+        const authority = value.slice(value.indexOf('://') + 3).split(/[/?#]/u)[0] ?? ''
+        if (authority.includes('@')) return false
         const url = new URL(value)
         return !url.username && !url.password
     } catch {
@@ -18,7 +20,7 @@ function isSafeHref(value: string) {
     }
 }
 
-export const actionSchema = z.object({
+export const actionSchema = z.strictObject({
     id: identifier,
     label: z.string().min(1).max(200),
     href: z.string().max(2048).refine(isSafeHref, 'Use an app path or an HTTP(S) URL').optional(),

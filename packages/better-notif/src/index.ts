@@ -279,7 +279,7 @@ export function notification<
                 '/notification/set-read',
                 {
                     method: 'POST',
-                    body: z.object({ id: identifier, read: z.boolean() }),
+                    body: z.strictObject({ id: identifier, read: z.boolean() }),
                     use: [sessionMiddleware],
                     metadata: { noStore: true },
                 },
@@ -300,7 +300,7 @@ export function notification<
                 '/notification/set-archived',
                 {
                     method: 'POST',
-                    body: z.object({ id: identifier, archived: z.boolean() }),
+                    body: z.strictObject({ id: identifier, archived: z.boolean() }),
                     use: [sessionMiddleware],
                     metadata: { noStore: true },
                 },

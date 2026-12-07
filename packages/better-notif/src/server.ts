@@ -34,7 +34,7 @@ async function related<T extends { id: string }>(
 ): Promise<T[]> {
     const rows: T[] = []
     let cursor: string | undefined
-    for (;;) {
+    for (let pages = 0; pages < 100; pages++) {
         const page = await adapter.findMany<T>({
             model,
             select,
@@ -46,9 +46,11 @@ async function related<T extends { id: string }>(
             ],
         })
         rows.push(...page)
-        if (page.length < 100) return rows
-        cursor = page.at(-1)?.id
+        const next = page.at(-1)?.id
+        if (page.length < 100 || !next || next === cursor) return rows
+        cursor = next
     }
+    return rows
 }
 
 async function recipientData(
