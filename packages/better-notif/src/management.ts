@@ -119,7 +119,7 @@ export async function mutateNotifications<TContext, F extends NotificationFields
     // Explicit IDs also produce results for missing/foreign records without distinguishing them.
     const candidates = target.ids
         ? [...new Set(target.ids)]
-              .sort((a, b) => compareId(a, b, serial))
+              .toSorted((a, b) => compareId(a, b, serial))
               .filter((id) => !target.cursor || compareId(id, target.cursor, serial) > 0)
               .slice(0, target.limit + 1)
         : (

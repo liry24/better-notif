@@ -88,7 +88,7 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
                     query.fields === undefined
                         ? undefined
                         : Object.fromEntries(
-                              Object.entries(query.fields).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+                              Object.entries(query.fields).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
                           ),
             })
         },

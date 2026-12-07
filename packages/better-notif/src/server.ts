@@ -27,13 +27,25 @@ import type {
     StoredNotification,
 } from './types'
 
-function isUniqueConstraintError(error: unknown): boolean {
-    if (!error || typeof error !== 'object') return false
-    const code = String(Reflect.get(error, 'code') ?? Reflect.get(error, 'errno') ?? '')
-    if (['SQLITE_CONSTRAINT_UNIQUE', 'SQLITE_CONSTRAINT', '23505', '1062', 'ER_DUP_ENTRY', 'P2002'].includes(code))
-        return true
-    const message = error instanceof Error ? error.message : String(error)
-    return /unique constraint|duplicate key|duplicate entry/iu.test(message)
+const uniqueCodes = new Set([
+    'SQLITE_CONSTRAINT_UNIQUE',
+    'SQLITE_CONSTRAINT',
+    '23505',
+    '1062',
+    'ER_DUP_ENTRY',
+    'P2002',
+    '2067',
+    '1555',
+])
+
+function isUniqueConstraintError(error: unknown, depth = 0): boolean {
+    if (!error || typeof error !== 'object' || depth > 4) return false
+    const code = String(
+        Reflect.get(error, 'code') ?? Reflect.get(error, 'errcode') ?? Reflect.get(error, 'errno') ?? '',
+    )
+    if (uniqueCodes.has(code)) return true
+    if (error instanceof Error && /unique|duplicate/iu.test(error.message)) return true
+    return isUniqueConstraintError(Reflect.get(error, 'cause'), depth + 1)
 }
 
 async function related<T extends { id: string }>(
@@ -165,7 +177,7 @@ export async function send<TContext, F extends NotificationFields, K extends Not
                   })
               ).map((user) => user.id)
             : [...new Set(input.recipients)]
-                  .sort((a, b) => compareId(a, b, serial))
+                  .toSorted((a, b) => compareId(a, b, serial))
                   .filter((id) => input.cursor === undefined || compareId(id, input.cursor, serial) > 0)
                   .slice(0, input.limit + 1)
     const results: RecipientResult<F, K>[] = []

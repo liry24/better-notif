@@ -19,7 +19,10 @@ function encodeBase64Url(text: string): string {
 
 function decodeBase64Url(encoded: string): string {
     if (!/^[A-Za-z0-9_-]+$/u.test(encoded)) throw new TypeError('Invalid base64url')
-    const padded = encoded.replace(/-/gu, '+').replace(/_/gu, '/').padEnd(Math.ceil(encoded.length / 4) * 4, '=')
+    const padded = encoded
+        .replace(/-/gu, '+')
+        .replace(/_/gu, '/')
+        .padEnd(Math.ceil(encoded.length / 4) * 4, '=')
     const binary = atob(padded)
     const bytes = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
@@ -100,7 +103,7 @@ async function pageRows(ctx: NotificationContext, where: Where[], limit: number,
     const serial = ctx.options.advanced?.database?.generateId === 'serial'
     const complete = older
         .filter((row) => row.createdAt.getTime() > boundary.getTime())
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || compareId(b.id, a.id, serial))
+        .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || compareId(b.id, a.id, serial))
     const boundaryRows = await fetch(
         [{ field: 'createdAt', value: boundary }],
         'id',
@@ -128,9 +131,6 @@ export async function listNotifications<F extends NotificationFields, K extends 
         notifications: await Promise.all(rows.slice(0, limit).map((row) => model.present(row))),
         total,
         hasMore,
-        nextCursor:
-            hasMore && last
-                ? encodeBase64Url(JSON.stringify([last.createdAt.toISOString(), last.id]))
-                : null,
+        nextCursor: hasMore && last ? encodeBase64Url(JSON.stringify([last.createdAt.toISOString(), last.id])) : null,
     }
 }

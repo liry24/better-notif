@@ -1,3 +1,4 @@
+function keep(..._values: unknown[]) {}
 import { betterAuth } from 'better-auth'
 import { createAuthClient } from 'better-auth/client'
 import { createAuthClient as reactClient } from 'better-auth/react'
