@@ -70,6 +70,13 @@ export type {
     SendNotificationResult,
 } from './types'
 
+function sessionActor(ctx: {
+    context: { session: NonNullable<NotificationActor['session']> }
+    headers?: Headers | undefined
+}): NotificationActor {
+    return { session: ctx.context.session, headers: new Headers(ctx.headers) }
+}
+
 export function notification<
     TContext = undefined,
     const F extends NotificationFields = {},
@@ -165,7 +172,7 @@ export function notification<
                         model,
                         { ...ctx.body, userIds: [ctx.context.session.user.id] },
                         { field: 'delete' },
-                        { session: ctx.context.session, headers: new Headers(ctx.headers) },
+                        sessionActor(ctx),
                     ),
             ),
             setNotificationsRead: createAuthEndpoint(
@@ -183,7 +190,7 @@ export function notification<
                         model,
                         { ...ctx.body, userIds: [ctx.context.session.user.id] },
                         { field: 'readAt', value: ctx.body.read },
-                        { session: ctx.context.session, headers: new Headers(ctx.headers) },
+                        sessionActor(ctx),
                     ),
             ),
             setNotificationsArchived: createAuthEndpoint(
@@ -201,7 +208,7 @@ export function notification<
                         model,
                         { ...ctx.body, userIds: [ctx.context.session.user.id] },
                         { field: 'archivedAt', value: ctx.body.archived },
-                        { session: ctx.context.session, headers: new Headers(ctx.headers) },
+                        sessionActor(ctx),
                     ),
             ),
             listUserNotifications: createAuthEndpoint.serverOnly({ method: 'GET', query: targetSchema }, async (ctx) =>
@@ -240,11 +247,8 @@ export function notification<
                     metadata: { noStore: true },
                 },
                 async (ctx) =>
-                    withList(
-                        ctx.context,
-                        ctx.context.session.user.id,
-                        { session: ctx.context.session, headers: new Headers(ctx.headers) },
-                        (where) => listNotifications(ctx.context, model, ctx.context.session.user.id, ctx.query, where),
+                    withList(ctx.context, ctx.context.session.user.id, sessionActor(ctx), (where) =>
+                        listNotifications(ctx.context, model, ctx.context.session.user.id, ctx.query, where),
                     ),
             ),
             getUnreadNotificationCount: createAuthEndpoint(
@@ -256,24 +260,19 @@ export function notification<
                     metadata: { noStore: true },
                 },
                 async (ctx) =>
-                    withList(
-                        ctx.context,
-                        ctx.context.session.user.id,
-                        { session: ctx.context.session, headers: new Headers(ctx.headers) },
-                        async (where) => ({
-                            count: await ctx.context.adapter.count({
-                                model: 'notification',
-                                where: [
-                                    ...where,
-                                    ...notificationWhere(
-                                        ctx.context.session.user.id,
-                                        { archived: 'unarchived', ...ctx.query, read: 'unread' },
-                                        model,
-                                    ),
-                                ],
-                            }),
+                    withList(ctx.context, ctx.context.session.user.id, sessionActor(ctx), async (where) => ({
+                        count: await ctx.context.adapter.count({
+                            model: 'notification',
+                            where: [
+                                ...where,
+                                ...notificationWhere(
+                                    ctx.context.session.user.id,
+                                    { archived: 'unarchived', ...ctx.query, read: 'unread' },
+                                    model,
+                                ),
+                            ],
                         }),
-                    ),
+                    })),
             ),
             setNotificationRead: createAuthEndpoint(
                 '/notification/set-read',
@@ -293,7 +292,7 @@ export function notification<
                         'readAt',
                         ctx.body.read,
                         [],
-                        { session: ctx.context.session, headers: new Headers(ctx.headers) },
+                        sessionActor(ctx),
                     ),
             ),
             setNotificationArchived: createAuthEndpoint(
@@ -314,7 +313,7 @@ export function notification<
                         'archivedAt',
                         ctx.body.archived,
                         [],
-                        { session: ctx.context.session, headers: new Headers(ctx.headers) },
+                        sessionActor(ctx),
                     ),
             ),
         },

@@ -5,7 +5,7 @@ import { APIError } from 'better-auth/api'
 import type { NotificationChanges } from './fields'
 import type { NotificationFields, NotificationTypes, NotificationModel } from './fields'
 import { authorize, before, after, serverActor } from './lifecycle'
-import { compareId } from './query'
+import { pageIds } from './query'
 import type {
     NotificationActor,
     NotificationCreateContext,
@@ -75,6 +75,24 @@ async function related<T extends { id: string }>(
     return rows
 }
 
+const accountFields = [
+    'id',
+    'userId',
+    'accountId',
+    'providerId',
+    'scope',
+    'createdAt',
+    'updatedAt',
+    'accessTokenExpiresAt',
+    'refreshTokenExpiresAt',
+] as const
+const sessionFields = ['id', 'userId', 'createdAt', 'updatedAt', 'expiresAt', 'ipAddress', 'userAgent'] as const
+
+function pick<T extends object, K extends keyof T>(source: T, keys: readonly K[]): Pick<T, K> {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Every key in K is copied from source.
+    return Object.fromEntries(keys.map((key) => [key, source[key]])) as Pick<T, K>
+}
+
 async function recipientData(
     ctx: NotificationContext,
     recipientId: string,
@@ -89,61 +107,21 @@ async function recipientData(
     if (!includeRelated) return { user, accounts: [], sessions: [] }
     const where: Where[] = [{ field: 'userId', value: recipientId }]
     const [accounts, sessions] = await Promise.all([
-        related<RecipientAccount>(ctx.adapter, 'account', where, [
-            'id',
-            'userId',
-            'accountId',
-            'providerId',
-            'scope',
-            'createdAt',
-            'updatedAt',
-            'accessTokenExpiresAt',
-            'refreshTokenExpiresAt',
-        ]),
+        related<RecipientAccount>(ctx.adapter, 'account', where, [...accountFields]),
         ctx.options.secondaryStorage
             ? ctx.internalAdapter.listSessions(recipientId, { onlyActiveSessions: true })
             : related<RecipientSession>(
                   ctx.adapter,
                   'session',
                   [...where, { field: 'expiresAt', operator: 'gt', value: new Date() }],
-                  ['id', 'userId', 'createdAt', 'updatedAt', 'expiresAt', 'ipAddress', 'userAgent'],
+                  [...sessionFields],
               ),
     ])
     // Adapter output transforms can reintroduce unselected fields; project before calling app code.
     return {
         user,
-        accounts: accounts.map(
-            ({
-                id,
-                userId,
-                accountId,
-                providerId,
-                scope,
-                createdAt,
-                updatedAt,
-                accessTokenExpiresAt,
-                refreshTokenExpiresAt,
-            }) => ({
-                id,
-                userId,
-                accountId,
-                providerId,
-                scope,
-                createdAt,
-                updatedAt,
-                accessTokenExpiresAt,
-                refreshTokenExpiresAt,
-            }),
-        ),
-        sessions: sessions.map(({ id, userId, createdAt, updatedAt, expiresAt, ipAddress, userAgent }) => ({
-            id,
-            userId,
-            createdAt,
-            updatedAt,
-            expiresAt,
-            ipAddress,
-            userAgent,
-        })),
+        accounts: accounts.map((row) => pick(row, accountFields)),
+        sessions: sessions.map((row) => pick(row, sessionFields)),
     }
 }
 
@@ -176,10 +154,7 @@ export async function send<TContext, F extends NotificationFields, K extends Not
                       where: input.cursor === undefined ? [] : [{ field: 'id', operator: 'gt', value: input.cursor }],
                   })
               ).map((user) => user.id)
-            : [...new Set(input.recipients)]
-                  .toSorted((a, b) => compareId(a, b, serial))
-                  .filter((id) => input.cursor === undefined || compareId(id, input.cursor, serial) > 0)
-                  .slice(0, input.limit + 1)
+            : pageIds(input.recipients, input.cursor, input.limit, serial)
     const results: RecipientResult<F, K>[] = []
     // Scan at most 100 candidates per call; use application jobs and ID batches for large audiences.
     for (const userId of ids.slice(0, input.limit)) {

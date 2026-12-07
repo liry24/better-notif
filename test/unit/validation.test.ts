@@ -107,9 +107,11 @@ it('rejects undefined, missing, and null-range values in scopeWhere and falls ba
         },
         undefined,
     )
-    expect(() => model.scopeWhere({ where: [{ field: 'orgId', value: undefined }] })).toThrow()
-    expect(() => model.scopeWhere({ where: [{ field: 'orgId' }] })).toThrow()
-    expect(() => model.scopeWhere({ where: [{ field: 'createdAt', operator: 'gt', value: null }] })).toThrow()
+    expect(() => model.scopeWhere({ where: [{ field: 'orgId', value: undefined }] })).toThrow(/denied|invalid/iu)
+    expect(() => model.scopeWhere({ where: [{ field: 'orgId' }] })).toThrow(/denied|invalid/iu)
+    expect(() => model.scopeWhere({ where: [{ field: 'createdAt', operator: 'gt', value: null }] })).toThrow(
+        /denied|invalid/iu,
+    )
     await expect(
         model.prepare({
             type: 'event',
@@ -118,7 +120,7 @@ it('rejects undefined, missing, and null-range values in scopeWhere and falls ba
             secret: 's',
             payload: JSON.parse('{"__proto__":{"polluted":true}}'),
         }),
-    ).rejects.toThrow()
+    ).rejects.toThrow(/denied|invalid/iu)
     const malformed: StoredNotification = {
         id: 'bad',
         userId: 'user',

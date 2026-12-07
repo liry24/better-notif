@@ -5,7 +5,7 @@ import * as z from 'zod'
 
 import type { NotificationFields, NotificationFieldFilters, NotificationTypes, NotificationModel } from './fields'
 import { serverActor } from './lifecycle'
-import { compareId } from './query'
+import { filterConditions, pageIds } from './query'
 import { identifier } from './schema'
 import { setState, deleteRecord } from './server'
 import type { NotificationActor } from './types'
@@ -54,17 +54,12 @@ export interface NotificationBatchResult<F extends NotificationFields = {}, K ex
 }
 
 function scope(target: Target, model: { filterWhere: (input: unknown) => Where[] }): Where[] {
-    const where: Where[] =
-        target.userIds === 'all' ? [] : [{ field: 'userId', operator: 'in', value: [...new Set(target.userIds)] }]
-    const filter = target.filter
-    where.push(...model.filterWhere(filter?.fields))
-    if (filter?.type !== undefined) where.push({ field: 'type', value: filter.type })
-    if (filter?.createdBefore) where.push({ field: 'createdAt', operator: 'lt', value: filter.createdBefore })
-    if (filter?.read && filter.read !== 'all')
-        where.push({ field: 'readAt', operator: filter.read === 'read' ? 'ne' : 'eq', value: null })
-    if (filter?.archived && filter.archived !== 'all')
-        where.push({ field: 'archivedAt', operator: filter.archived === 'archived' ? 'ne' : 'eq', value: null })
-    return where
+    return [
+        ...(target.userIds === 'all'
+            ? []
+            : [{ field: 'userId', operator: 'in' as const, value: [...new Set(target.userIds)] }]),
+        ...filterConditions(target.filter, model),
+    ]
 }
 
 export async function listUserNotifications<F extends NotificationFields, K extends NotificationTypes>(
@@ -118,10 +113,7 @@ export async function mutateNotifications<TContext, F extends NotificationFields
     const serial = ctx.options.advanced?.database?.generateId === 'serial'
     // Explicit IDs also produce results for missing/foreign records without distinguishing them.
     const candidates = target.ids
-        ? [...new Set(target.ids)]
-              .toSorted((a, b) => compareId(a, b, serial))
-              .filter((id) => !target.cursor || compareId(id, target.cursor, serial) > 0)
-              .slice(0, target.limit + 1)
+        ? pageIds(target.ids, target.cursor, target.limit, serial)
         : (
               await ctx.adapter.findMany<{ id: string }>({
                   model: 'notification',

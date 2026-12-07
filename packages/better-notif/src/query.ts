@@ -56,18 +56,42 @@ function decodeCursor(cursor?: string) {
     }
 }
 
+export function pageIds(ids: readonly string[], cursor: string | undefined, limit: number, serial: boolean): string[] {
+    return [...new Set(ids)]
+        .toSorted((a, b) => compareId(a, b, serial))
+        .filter((id) => cursor === undefined || compareId(id, cursor, serial) > 0)
+        .slice(0, limit + 1)
+}
+
+export function filterConditions(
+    filter:
+        | {
+              type?: string | undefined
+              read?: string | undefined
+              archived?: string | undefined
+              createdBefore?: Date | undefined
+              fields?: unknown
+          }
+        | undefined,
+    model: { filterWhere: (input: unknown) => Where[] },
+): Where[] {
+    if (!filter) return []
+    const where: Where[] = [...model.filterWhere(filter.fields)]
+    if (filter.type !== undefined) where.push({ field: 'type', value: filter.type })
+    if (filter.createdBefore) where.push({ field: 'createdAt', operator: 'lt', value: filter.createdBefore })
+    if (filter.read && filter.read !== 'all')
+        where.push({ field: 'readAt', operator: filter.read === 'unread' ? 'eq' : 'ne', value: null })
+    if (filter.archived && filter.archived !== 'all')
+        where.push({ field: 'archivedAt', operator: filter.archived === 'unarchived' ? 'eq' : 'ne', value: null })
+    return where
+}
+
 export function notificationWhere(
     userId: string,
     query: { type?: string | undefined; read?: string | undefined; archived?: string | undefined; fields?: unknown },
     model: { filterWhere: (input: unknown) => Where[] },
 ): Where[] {
-    const where: Where[] = [{ field: 'userId', value: userId }, ...model.filterWhere(query.fields)]
-    if (query.type !== undefined) where.push({ field: 'type', value: query.type })
-    if (query.read && query.read !== 'all')
-        where.push({ field: 'readAt', operator: query.read === 'unread' ? 'eq' : 'ne', value: null })
-    if (query.archived && query.archived !== 'all')
-        where.push({ field: 'archivedAt', operator: query.archived === 'unarchived' ? 'eq' : 'ne', value: null })
-    return where
+    return [{ field: 'userId', value: userId }, ...filterConditions(query, model)]
 }
 
 async function pageRows(ctx: NotificationContext, where: Where[], limit: number, cursor?: string) {
