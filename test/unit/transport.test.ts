@@ -81,3 +81,16 @@ it('bounds full pages with array paths without converting mixed strings or nulls
         parseNotificationTransport(JSON.stringify(legacy), decodeNotificationDates(encodeNotificationDates(legacy))),
     ).toEqual({ values: [{ date }, { date: null }] })
 })
+
+it('coalesces nested array date paths within the header budget', () => {
+    const date = new Date('2026-01-01T00:00:00.000Z')
+    const data = {
+        notifications: Array.from({ length: 100 }, () => ({
+            createdAt: date,
+            events: [{ at: date }, { at: date }],
+        })),
+    }
+    const header = encodeNotificationDates(data)
+    expect(header.length).toBeLessThan(200)
+    expect(parseNotificationTransport(JSON.stringify(data), decodeNotificationDates(header))).toEqual(data)
+})

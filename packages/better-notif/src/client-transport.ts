@@ -19,7 +19,7 @@ export const notificationFetchPlugin = {
             if (
                 url.origin !== base.origin ||
                 !url.pathname.startsWith(prefix) ||
-                !isNotificationPath(url.pathname.slice(prefix.length))
+                !isNotificationPath(url.pathname.slice(prefix.length).replace(/\/$/u, ''))
             )
                 return
             const paths = decodeNotificationDates(response.headers.get(notificationDateHeader))

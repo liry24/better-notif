@@ -20,12 +20,25 @@ function record(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object'
 }
 
+function isDate(value: unknown): value is Date {
+    return value instanceof Date || Object.prototype.toString.call(value) === '[object Date]'
+}
+
 function safeKey(key: unknown): key is string {
     return typeof key === 'string' && !['__proto__', 'prototype', 'constructor'].includes(key)
 }
 
+function isCompatiblePath(target: unknown, path: readonly string[], index = 0): boolean {
+    if (index === path.length) return target === null || isDate(target)
+    const key = path[index]!
+    if (key === '*') return Array.isArray(target) && target.every((item) => isCompatiblePath(item, path, index + 1))
+    if (!record(target)) return false
+    if (!Object.hasOwn(target, key)) return true
+    return isCompatiblePath(target[key], path, index + 1)
+}
+
 export function notificationDatePaths(value: unknown): string[][] {
-    if (value instanceof Date) return Number.isFinite(value.getTime()) ? [[]] : []
+    if (isDate(value)) return Number.isFinite(value.getTime()) ? [[]] : []
     if (!record(value)) return []
     const children = Object.entries(value).map(([key, child]) => ({ key, paths: notificationDatePaths(child) }))
     if (!Array.isArray(value)) return children.flatMap(({ key, paths }) => paths.map((path) => [key, ...path]))
@@ -34,19 +47,9 @@ export function notificationDatePaths(value: unknown): string[][] {
     const merged = new Map<string, string[]>()
     for (const { paths } of children) {
         for (const path of paths) {
-            if (path.includes('*')) continue
             const identity = JSON.stringify(path)
             if (merged.has(identity)) continue
-            const compatible = value.every((child: unknown) => {
-                let target = child
-                for (const key of path) {
-                    if (!record(target)) return false
-                    if (!Object.hasOwn(target, key)) return true
-                    target = target[key]
-                }
-                return target === null || target instanceof Date
-            })
-            if (compatible) merged.set(identity, path)
+            if (value.every((child: unknown) => isCompatiblePath(child, path))) merged.set(identity, path)
         }
     }
     return [

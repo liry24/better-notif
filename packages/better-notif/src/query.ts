@@ -1,5 +1,3 @@
-import { Buffer } from 'node:buffer'
-
 import type { Where } from '@better-auth/core/db/adapter'
 import { APIError } from 'better-auth/api'
 import * as z from 'zod'
@@ -10,11 +8,45 @@ import type { NotificationListQuery } from './schema'
 import type { NotificationContext, NotificationList, StoredNotification } from './types'
 
 const cursorSchema = z.tuple([z.iso.datetime(), identifier])
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+function encodeBase64Url(text: string): string {
+    let binary = ''
+    for (const byte of encoder.encode(text)) binary += String.fromCharCode(byte)
+    return btoa(binary).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '')
+}
+
+function decodeBase64Url(encoded: string): string {
+    if (!/^[A-Za-z0-9_-]+$/u.test(encoded)) throw new TypeError('Invalid base64url')
+    const padded = encoded
+        .replace(/-/gu, '+')
+        .replace(/_/gu, '/')
+        .padEnd(Math.ceil(encoded.length / 4) * 4, '=')
+    const binary = atob(padded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    return decoder.decode(bytes)
+}
+
+export function compareUtf8(a: string, b: string): number {
+    const left = encoder.encode(a)
+    const right = encoder.encode(b)
+    const len = Math.min(left.length, right.length)
+    for (let i = 0; i < len; i++) {
+        if (left[i] !== right[i]) return left[i]! - right[i]!
+    }
+    return left.length - right.length
+}
+
+export function compareId(a: string, b: string, serial: boolean): number {
+    return serial ? Number(a) - Number(b) : compareUtf8(a, b)
+}
 
 function decodeCursor(cursor?: string) {
     if (!cursor) return undefined
     try {
-        const [date, id] = cursorSchema.parse(JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')))
+        const [date, id] = cursorSchema.parse(JSON.parse(decodeBase64Url(cursor)))
         return { createdAt: new Date(date), id }
     } catch {
         throw new APIError('BAD_REQUEST', {
@@ -24,18 +56,42 @@ function decodeCursor(cursor?: string) {
     }
 }
 
+export function pageIds(ids: readonly string[], cursor: string | undefined, limit: number, serial: boolean): string[] {
+    return [...new Set(ids)]
+        .toSorted((a, b) => compareId(a, b, serial))
+        .filter((id) => cursor === undefined || compareId(id, cursor, serial) > 0)
+        .slice(0, limit + 1)
+}
+
+export function filterConditions(
+    filter:
+        | {
+              type?: string | undefined
+              read?: string | undefined
+              archived?: string | undefined
+              createdBefore?: Date | undefined
+              fields?: unknown
+          }
+        | undefined,
+    model: { filterWhere: (input: unknown) => Where[] },
+): Where[] {
+    if (!filter) return []
+    const where: Where[] = [...model.filterWhere(filter.fields)]
+    if (filter.type !== undefined) where.push({ field: 'type', value: filter.type })
+    if (filter.createdBefore) where.push({ field: 'createdAt', operator: 'lt', value: filter.createdBefore })
+    if (filter.read && filter.read !== 'all')
+        where.push({ field: 'readAt', operator: filter.read === 'unread' ? 'eq' : 'ne', value: null })
+    if (filter.archived && filter.archived !== 'all')
+        where.push({ field: 'archivedAt', operator: filter.archived === 'unarchived' ? 'eq' : 'ne', value: null })
+    return where
+}
+
 export function notificationWhere(
     userId: string,
     query: { type?: string | undefined; read?: string | undefined; archived?: string | undefined; fields?: unknown },
     model: { filterWhere: (input: unknown) => Where[] },
 ): Where[] {
-    const where: Where[] = [{ field: 'userId', value: userId }, ...model.filterWhere(query.fields)]
-    if (query.type !== undefined) where.push({ field: 'type', value: query.type })
-    if (query.read && query.read !== 'all')
-        where.push({ field: 'readAt', operator: query.read === 'unread' ? 'eq' : 'ne', value: null })
-    if (query.archived && query.archived !== 'all')
-        where.push({ field: 'archivedAt', operator: query.archived === 'unarchived' ? 'eq' : 'ne', value: null })
-    return where
+    return [{ field: 'userId', value: userId }, ...filterConditions(query, model)]
 }
 
 async function pageRows(ctx: NotificationContext, where: Where[], limit: number, cursor?: string) {
@@ -71,11 +127,7 @@ async function pageRows(ctx: NotificationContext, where: Where[], limit: number,
     const serial = ctx.options.advanced?.database?.generateId === 'serial'
     const complete = older
         .filter((row) => row.createdAt.getTime() > boundary.getTime())
-        .toSorted(
-            (a, b) =>
-                b.createdAt.getTime() - a.createdAt.getTime() ||
-                (serial ? Number(b.id) - Number(a.id) : Buffer.compare(Buffer.from(b.id), Buffer.from(a.id))),
-        )
+        .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || compareId(b.id, a.id, serial))
     const boundaryRows = await fetch(
         [{ field: 'createdAt', value: boundary }],
         'id',
@@ -103,9 +155,6 @@ export async function listNotifications<F extends NotificationFields, K extends 
         notifications: await Promise.all(rows.slice(0, limit).map((row) => model.present(row))),
         total,
         hasMore,
-        nextCursor:
-            hasMore && last
-                ? Buffer.from(JSON.stringify([last.createdAt.toISOString(), last.id])).toString('base64url')
-                : null,
+        nextCursor: hasMore && last ? encodeBase64Url(JSON.stringify([last.createdAt.toISOString(), last.id])) : null,
     }
 }

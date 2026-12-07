@@ -118,10 +118,14 @@ function invalid(message: string): never {
 }
 
 // Used only for explicitly declared JSON fields. Other native fields retain their own types, including Date.
-function isJSON(value: unknown, ancestors = new Set<object>()): boolean {
+const forbiddenKeys = new Set(['__proto__', 'prototype', 'constructor'])
+const maxJsonDepth = 32
+
+function isJSON(value: unknown, ancestors = new Set<object>(), visited = new Set<object>(), depth = 0): boolean {
     if (value === null || typeof value === 'string' || typeof value === 'boolean') return true
     if (typeof value === 'number') return Number.isFinite(value)
-    if (typeof value !== 'object' || ancestors.has(value)) return false
+    if (typeof value !== 'object' || depth >= maxJsonDepth || ancestors.has(value)) return false
+    if (visited.has(value)) return true
     if (
         !Array.isArray(value) &&
         Object.getPrototypeOf(value) !== Object.prototype &&
@@ -136,14 +140,16 @@ function isJSON(value: unknown, ancestors = new Set<object>()): boolean {
             const descriptor = Object.getOwnPropertyDescriptor(value, key)!
             return (
                 typeof key === 'string' &&
+                !forbiddenKeys.has(key) &&
                 descriptor.enumerable === true &&
                 'value' in descriptor &&
                 (!Array.isArray(value) || /^(0|[1-9]\d*)$/u.test(key)) &&
-                isJSON(descriptor.value, ancestors)
+                isJSON(descriptor.value, ancestors, visited, depth + 1)
             )
         }) &&
         (!Array.isArray(value) || keys.length === value.length + 1)
     ancestors.delete(value)
+    if (valid) visited.add(value)
     return valid
 }
 
@@ -397,15 +403,23 @@ export function createNotificationModel<F extends NotificationFields, K extends 
     }
 
     async function present(row: StoredNotification): Promise<Notification<F, K>> {
-        const content = contentSchema.parse(row)
-        let current = !registry || Object.hasOwn(registry, row.type)
+        const parsed = contentSchema.safeParse(row)
+        const content = parsed.success
+            ? parsed.data
+            : {
+                  type: typeof row.type === 'string' ? row.type : '',
+                  title: typeof row.title === 'string' ? row.title : '',
+                  body: typeof row.body === 'string' ? row.body : null,
+                  actions: [],
+              }
+        let current = parsed.success && (!registry || Object.hasOwn(registry, row.type))
         const declared = current ? logicalFields(row.type) : fields
         const values: Record<string, unknown> = {}
         for (const [name, field] of Object.entries(declared)) {
+            if (field.returned === false) continue
             let value: unknown = row[name] ?? null
             if ((field.required && value === null) || (!field.validator?.output && !matchesField(value, field)))
                 current = false
-            if (field.returned === false) continue
             if (value !== null && field.validator?.output) {
                 try {
                     value = (await validate(field.validator.output, value)) ?? null
@@ -529,7 +543,13 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                     !value.every((item: unknown) => item !== null && matchesField(item, field))
                 )
                     return denyScope()
-            } else if (!matchesField(value, { ...field, required: false })) return denyScope()
+            } else if (
+                !Object.hasOwn(term, 'value') ||
+                value === undefined ||
+                (value === null && ['lt', 'lte', 'gt', 'gte'].includes(operator)) ||
+                !matchesField(value, { ...field, required: false })
+            )
+                return denyScope()
             // Every policy term is ANDed with mandatory ownership and the requested filters.
             // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Every native operator and value is checked above.
             return { field: name, operator, value, connector: 'AND' } as Where

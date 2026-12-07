@@ -5,6 +5,7 @@ import { APIError } from 'better-auth/api'
 import type { NotificationChanges } from './fields'
 import type { NotificationFields, NotificationTypes, NotificationModel } from './fields'
 import { authorize, before, after, serverActor } from './lifecycle'
+import { pageIds } from './query'
 import type {
     NotificationActor,
     NotificationCreateContext,
@@ -26,6 +27,27 @@ import type {
     StoredNotification,
 } from './types'
 
+const uniqueCodes = new Set([
+    'SQLITE_CONSTRAINT_UNIQUE',
+    'SQLITE_CONSTRAINT',
+    '23505',
+    '1062',
+    'ER_DUP_ENTRY',
+    'P2002',
+    '2067',
+    '1555',
+])
+
+function isUniqueConstraintError(error: unknown, depth = 0): boolean {
+    if (!error || typeof error !== 'object' || depth > 4) return false
+    const code = String(
+        Reflect.get(error, 'code') ?? Reflect.get(error, 'errcode') ?? Reflect.get(error, 'errno') ?? '',
+    )
+    if (uniqueCodes.has(code)) return true
+    if (error instanceof Error && /unique|duplicate/iu.test(error.message)) return true
+    return isUniqueConstraintError(Reflect.get(error, 'cause'), depth + 1)
+}
+
 async function related<T extends { id: string }>(
     adapter: NotificationContext['adapter'],
     model: string,
@@ -34,7 +56,7 @@ async function related<T extends { id: string }>(
 ): Promise<T[]> {
     const rows: T[] = []
     let cursor: string | undefined
-    for (;;) {
+    for (let pages = 0; pages < 100; pages++) {
         const page = await adapter.findMany<T>({
             model,
             select,
@@ -46,9 +68,29 @@ async function related<T extends { id: string }>(
             ],
         })
         rows.push(...page)
-        if (page.length < 100) return rows
-        cursor = page.at(-1)?.id
+        const next = page.at(-1)?.id
+        if (page.length < 100 || !next || next === cursor) return rows
+        cursor = next
     }
+    return rows
+}
+
+const accountFields = [
+    'id',
+    'userId',
+    'accountId',
+    'providerId',
+    'scope',
+    'createdAt',
+    'updatedAt',
+    'accessTokenExpiresAt',
+    'refreshTokenExpiresAt',
+] as const
+const sessionFields = ['id', 'userId', 'createdAt', 'updatedAt', 'expiresAt', 'ipAddress', 'userAgent'] as const
+
+function pick<T extends object, K extends keyof T>(source: T, keys: readonly K[]): Pick<T, K> {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Every key in K is copied from source.
+    return Object.fromEntries(keys.map((key) => [key, source[key]])) as Pick<T, K>
 }
 
 async function recipientData(
@@ -65,61 +107,21 @@ async function recipientData(
     if (!includeRelated) return { user, accounts: [], sessions: [] }
     const where: Where[] = [{ field: 'userId', value: recipientId }]
     const [accounts, sessions] = await Promise.all([
-        related<RecipientAccount>(ctx.adapter, 'account', where, [
-            'id',
-            'userId',
-            'accountId',
-            'providerId',
-            'scope',
-            'createdAt',
-            'updatedAt',
-            'accessTokenExpiresAt',
-            'refreshTokenExpiresAt',
-        ]),
+        related<RecipientAccount>(ctx.adapter, 'account', where, [...accountFields]),
         ctx.options.secondaryStorage
             ? ctx.internalAdapter.listSessions(recipientId, { onlyActiveSessions: true })
             : related<RecipientSession>(
                   ctx.adapter,
                   'session',
                   [...where, { field: 'expiresAt', operator: 'gt', value: new Date() }],
-                  ['id', 'userId', 'createdAt', 'updatedAt', 'expiresAt', 'ipAddress', 'userAgent'],
+                  [...sessionFields],
               ),
     ])
     // Adapter output transforms can reintroduce unselected fields; project before calling app code.
     return {
         user,
-        accounts: accounts.map(
-            ({
-                id,
-                userId,
-                accountId,
-                providerId,
-                scope,
-                createdAt,
-                updatedAt,
-                accessTokenExpiresAt,
-                refreshTokenExpiresAt,
-            }) => ({
-                id,
-                userId,
-                accountId,
-                providerId,
-                scope,
-                createdAt,
-                updatedAt,
-                accessTokenExpiresAt,
-                refreshTokenExpiresAt,
-            }),
-        ),
-        sessions: sessions.map(({ id, userId, createdAt, updatedAt, expiresAt, ipAddress, userAgent }) => ({
-            id,
-            userId,
-            createdAt,
-            updatedAt,
-            expiresAt,
-            ipAddress,
-            userAgent,
-        })),
+        accounts: accounts.map((row) => pick(row, accountFields)),
+        sessions: sessions.map((row) => pick(row, sessionFields)),
     }
 }
 
@@ -140,6 +142,7 @@ export async function send<TContext, F extends NotificationFields, K extends Not
     input: SendInput<TContext>,
     actor: NotificationActor = serverActor(),
 ): Promise<SendNotificationResult<F, K>> {
+    const serial = ctx.options.advanced?.database?.generateId === 'serial'
     const ids =
         input.recipients === 'all'
             ? (
@@ -151,10 +154,7 @@ export async function send<TContext, F extends NotificationFields, K extends Not
                       where: input.cursor === undefined ? [] : [{ field: 'id', operator: 'gt', value: input.cursor }],
                   })
               ).map((user) => user.id)
-            : [...new Set(input.recipients)]
-                  .toSorted()
-                  .filter((id) => input.cursor === undefined || id > input.cursor)
-                  .slice(0, input.limit + 1)
+            : pageIds(input.recipients, input.cursor, input.limit, serial)
     const results: RecipientResult<F, K>[] = []
     // Scan at most 100 candidates per call; use application jobs and ID batches for large audiences.
     for (const userId of ids.slice(0, input.limit)) {
@@ -241,10 +241,12 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
             },
         })
     } catch (error) {
-        const winner = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
-        if (winner) {
-            if (options.access?.create) await authorize(options.access.create, await event(winner))
-            return duplicate(winner, input.contentHash, model)
+        if (isUniqueConstraintError(error)) {
+            const winner = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
+            if (winner) {
+                if (options.access?.create) await authorize(options.access.create, await event(winner))
+                return duplicate(winner, input.contentHash, model)
+            }
         }
         throw error
     }
@@ -292,21 +294,25 @@ export async function setState<TContext, F extends NotificationFields, K extends
     value: boolean,
     conditions: Where[] = [],
     actor: NotificationActor = serverActor(),
+    prefetched?: StoredNotification,
 ) {
     // Filters guard selection and the write; the saved state may no longer match them.
     const where: Where[] = [
         { field: 'id', value: id },
         { field: 'userId', value: userId },
     ]
-    const previous = await ctx.adapter.findOne<StoredNotification>({
-        model: 'notification',
-        where: [...where, ...conditions],
-    })
+    const previous =
+        prefetched ??
+        (await ctx.adapter.findOne<StoredNotification>({
+            model: 'notification',
+            where: [...where, ...conditions],
+        }))
     if (!previous)
         throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found' })
     const record = await model.present(previous)
     const timestamp = value ? new Date() : null
     let hook: HookStatus = 'skipped'
+    let updated: Notification<F, K> | undefined
     const apply = async <O extends 'setRead' | 'setArchived'>(
         operation: O,
         changes: NotificationMutationContext<F, K, O>['changes'],
@@ -331,8 +337,8 @@ export async function setState<TContext, F extends NotificationFields, K extends
             update: { [field]: timestamp },
         })
         if (changed) {
-            const saved = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
-            if (saved) hook = await after(ctx, hooks?.after, { ...event, record: await model.present(saved) })
+            updated = await model.present({ ...previous, [field]: timestamp })
+            hook = await after(ctx, hooks?.after, { ...event, record: updated })
         }
         return changed
     }
@@ -345,9 +351,11 @@ export async function setState<TContext, F extends NotificationFields, K extends
                   options.access?.setArchived,
                   options.hooks?.setArchived,
               )
+    if (changed > 0 && updated) return { notification: updated, changed: true, hook }
+    if ((previous[field] !== null) === value) return { notification: record, changed: false, hook }
     const row = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
     if (!row) throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found' })
-    return { notification: await model.present(row), changed: changed > 0, hook }
+    return { notification: await model.present(row), changed: false, hook }
 }
 export async function deleteRecord<TContext, F extends NotificationFields, K extends NotificationTypes>(
     ctx: NotificationContext,
@@ -357,9 +365,10 @@ export async function deleteRecord<TContext, F extends NotificationFields, K ext
     id: string,
     conditions: Where[] = [],
     actor: NotificationActor = serverActor(),
+    prefetched?: StoredNotification,
 ) {
     const where: Where[] = [{ field: 'id', value: id }, { field: 'userId', value: userId }, ...conditions]
-    const row = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
+    const row = prefetched ?? (await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where }))
     if (!row) return { deleted: false, hook: 'skipped' as HookStatus }
     const record = await model.present(row)
     const event: NotificationMutationContext<F, K, 'delete'> & { previous: typeof record } = {

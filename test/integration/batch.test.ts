@@ -99,7 +99,6 @@ it('loads every related row without tokens, including beyond the adapter default
         await app.ctx.internalAdapter.linkAccount({
             userId: user.id,
             providerId: `provider${index}`,
-            issuer: `https://provider${index}.example.com`,
             accountId: `account${index}`,
             accessToken: 'access-secret',
             refreshToken: 'refresh-secret',

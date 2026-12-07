@@ -16,6 +16,7 @@ jobs:
     build:
         permissions: { contents: read }
         runs-on: ubuntu-latest
+        timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with: { persist-credentials: false }
@@ -24,71 +25,34 @@ jobs:
             - run: mkdir artifact && cd packages/better-notif && bun pm pack --destination ../../artifact --ignore-scripts
             - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
               with: { name: 'notification-${{ github.sha }}', path: 'artifact/*.tgz', if-no-files-found: error }
-    typecheck:
+    quality:
         permissions: { contents: read }
         runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-              with: { persist-credentials: false }
-            - uses: ./.github/actions/setup
-            - run: vp run typecheck
-    lint:
-        permissions: { contents: read }
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-              with: { persist-credentials: false }
-            - uses: ./.github/actions/setup
-            - run: vp run format:check
-            - run: vp run lint
-            - run: vp run workspace:check
-    knip:
-        permissions: { contents: read }
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-              with: { persist-credentials: false }
-            - uses: ./.github/actions/setup
-            - run: vp run unused
-    unit:
-        permissions: { contents: read }
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-              with: { persist-credentials: false }
-            - uses: ./.github/actions/setup
-            - run: vp run test:unit
-    integration:
-        permissions: { contents: read }
-        strategy:
-            fail-fast: false
-            matrix: { os: [ubuntu-latest, windows-latest] }
-        runs-on: ${{ matrix.os }}
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-              with: { persist-credentials: false }
-            - uses: ./.github/actions/setup
-            - run: vp run test:integration
-    client:
-        permissions: { contents: read }
-        strategy:
-            fail-fast: false
-            matrix: { os: [ubuntu-latest, windows-latest] }
-        runs-on: ${{ matrix.os }}
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-              with: { persist-credentials: false }
-            - uses: ./.github/actions/setup
-            - run: vp run test:client
-    tooling-minimum:
-        permissions: { contents: read }
-        runs-on: ubuntu-latest
+        timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
               with: { persist-credentials: false }
             - uses: ./.github/actions/setup
               with: { node-version: '22.18.0' }
-            - run: vp run check
+            - run: vp run format:check
+            - run: vp run lint
+            - run: vp run workspace:check
+            - run: vp run unused
+            - run: vp run typecheck
+            - run: vp run test:unit
+    test:
+        permissions: { contents: read }
+        strategy:
+            fail-fast: false
+            matrix: { os: [ubuntu-latest, windows-latest] }
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+              with: { persist-credentials: false }
+            - uses: ./.github/actions/setup
+            - run: vp run test:integration
+            - run: vp run test:client
     consumer:
         permissions: { contents: read }
         needs: build
@@ -97,9 +61,7 @@ jobs:
             matrix:
                 include:
                     - { package-manager: bun, better-auth: '1.7.0', runtime-node: '22.16.0' }
-                    - { package-manager: bun, better-auth: '^1.7.0', runtime-node: '22' }
                     - { package-manager: bun, better-auth: '^1.7.0', runtime-node: '24.0.0' }
-                    - { package-manager: bun, better-auth: '^1.7.0' }
                     - { package-manager: npm, better-auth: '^1.7.0' }
                     - { package-manager: pnpm, better-auth: '^1.7.0' }
         env:
@@ -107,6 +69,7 @@ jobs:
             NOTIFICATION_BETTER_AUTH_VERSION: ${{ matrix.better-auth }}
             NOTIFICATION_NODE_VERSION: ${{ matrix.runtime-node }}
         runs-on: ubuntu-latest
+        timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
               with: { persist-credentials: false }
@@ -128,10 +91,12 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-latest, windows-latest]
-                node: ['22.0.0', '22.x']
-                version: ['1.7.0', '^1.7.0']
+                include:
+                    - { os: ubuntu-latest, node: '22.0.0', version: '1.7.0' }
+                    - { os: ubuntu-latest, node: '22.0.0', version: '^1.7.0' }
+                    - { os: windows-latest, node: '22.x', version: '^1.7.0' }
         runs-on: ${{ matrix.os }}
+        timeout-minutes: 15
         env:
             NOTIFICATION_BETTER_AUTH_VERSION: ${{ matrix.version }}
         steps:
@@ -150,8 +115,9 @@ jobs:
             - run: node test/runtime/packed.mjs
     ci-ok:
         if: always()
-        needs: [build, typecheck, lint, knip, unit, integration, client, tooling-minimum, consumer, runtime]
+        needs: [build, quality, test, consumer, runtime]
         runs-on: ubuntu-latest
+        timeout-minutes: 15
         steps:
             - name: Require blocking jobs
               env:

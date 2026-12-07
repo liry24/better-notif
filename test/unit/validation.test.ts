@@ -57,6 +57,7 @@ it('accepts navigable actions and rejects dangerous or ambiguous links', () => {
         ' https://example.com',
         'https://a\nb.test',
         'https://user:password@example.com',
+        'https://@example.com',
         'https:example.com',
     ]) {
         expect(
@@ -95,4 +96,57 @@ it('validates content and query bounds without silently accepting duplicate acti
         read: 'all',
         archived: 'unarchived',
     })
+})
+
+it('rejects undefined, missing, and null-range values in scopeWhere and falls back safely in present', async () => {
+    const model = createNotificationModel(
+        {
+            orgId: { type: 'string' },
+            secret: { type: 'string', returned: false },
+            payload: { type: 'json', required: false },
+        },
+        undefined,
+    )
+    expect(() => model.scopeWhere({ where: [{ field: 'orgId', value: undefined }] })).toThrow(/denied|invalid/iu)
+    expect(() => model.scopeWhere({ where: [{ field: 'orgId' }] })).toThrow(/denied|invalid/iu)
+    expect(() => model.scopeWhere({ where: [{ field: 'createdAt', operator: 'gt', value: null }] })).toThrow(
+        /denied|invalid/iu,
+    )
+    await expect(
+        model.prepare({
+            type: 'event',
+            title: 'Test',
+            orgId: 'org-1',
+            secret: 's',
+            payload: JSON.parse('{"__proto__":{"polluted":true}}'),
+        }),
+    ).rejects.toThrow(/denied|invalid/iu)
+    const malformed: StoredNotification = {
+        id: 'bad',
+        userId: 'user',
+        idempotencyKey: 'bad',
+        type: 'event',
+        title: '',
+        body: null,
+        actions: [{ id: 'x', label: 'X', href: 'javascript:alert(1)' }],
+        createdAt: new Date(),
+        readAt: null,
+        archivedAt: null,
+        orgId: 'org-1',
+    }
+    expect(await model.present(malformed)).toMatchObject({ id: 'bad', actions: [], schemaStatus: 'legacy' })
+    const missingPrivate: StoredNotification = {
+        id: 'ok',
+        userId: 'user',
+        idempotencyKey: 'ok',
+        type: 'event',
+        title: 'Valid',
+        body: null,
+        actions: [],
+        createdAt: new Date(),
+        readAt: null,
+        archivedAt: null,
+        orgId: 'org-1',
+    }
+    expect(await model.present(missingPrivate)).toMatchObject({ id: 'ok', schemaStatus: 'current' })
 })
