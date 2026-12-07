@@ -15,6 +15,7 @@ export type { NotificationAction, NotificationListQuery } from './schema'
 export type { NotificationInput, NotificationFields, NotificationFieldFilters, NotificationTypes } from './fields'
 export type { HookStatus, Notification, NotificationList, NotificationCount } from './types'
 export type { NotificationQuery } from './client-query'
+export type { NotificationBatchResult, NotificationMutation } from './management'
 
 type DefaultAuth = { options: { plugins: [ReturnType<typeof notification<undefined, {}, {}>>] } }
 type ServerPlugin<A extends { options: BetterAuthOptions }> = Extract<
@@ -99,8 +100,8 @@ export function notificationClient<
                 epoch.set(epoch.get() + 1)
                 for (const view of views) view.reset()
             }
+            let userId: string | null | undefined
             onMount(signal, () => {
-                let userId: string | null | undefined
                 return session.subscribe((state) => {
                     if (state.isPending) return
                     const next = state.data?.user.id ?? null

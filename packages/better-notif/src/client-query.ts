@@ -20,6 +20,13 @@ export interface NotificationQuery<F extends NotificationFields = {}, K extends 
     dispose: () => void
 }
 
+function cloneQuery<F extends NotificationFields>(input: NotificationListQuery<F>): NotificationListQuery<F> {
+    return {
+        ...input,
+        ...(input.fields === undefined ? {} : { fields: { ...input.fields } }),
+    }
+}
+
 export function createNotificationQuery<F extends NotificationFields, K extends NotificationTypes>(
     $fetch: ClientFetch,
     signal: WritableAtom<boolean>,
@@ -27,7 +34,7 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
     initial: NotificationListQuery<NotificationFieldsOf<F, K>>,
     onDispose: () => void = () => {},
 ) {
-    let query = structuredClone(initial)
+    let query = cloneQuery(initial)
     let cursor = query.cursor
     let revision = 0
     let disposed = false
@@ -81,7 +88,7 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
                     query.fields === undefined
                         ? undefined
                         : Object.fromEntries(
-                              Object.entries(query.fields).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+                              Object.entries(query.fields).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
                           ),
             })
         },
@@ -92,10 +99,12 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
             const next = notifications.value.data?.nextCursor
             if (disposed || !next) return
             cursor = next
-            reset()
-            await refetch()
+            revision++
+            notifications.set({ ...notifications.value, data: null, error: null, isPending: true, isRefetching: false })
+            await notifications.value.refetch()
         },
         async resetPage() {
+            if (disposed) return
             cursor = undefined
             reset()
             await refetch()
@@ -114,7 +123,7 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
             reset()
         },
         replace(next: NotificationListQuery<NotificationFieldsOf<F, K>>) {
-            query = structuredClone(next)
+            query = cloneQuery(next)
             cursor = query.cursor
             reset()
         },
