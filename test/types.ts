@@ -1,3 +1,4 @@
+function keep(..._values: unknown[]) {}
 import { betterAuth } from 'better-auth'
 import { createAuthClient } from 'better-auth/client'
 import { createAuthClient as reactClient } from 'better-auth/react'
@@ -102,7 +103,7 @@ const typedAuth = betterAuth({
                             item.amount.toFixed()
                         }
                         // @ts-expect-error Private fields are omitted from public results and callbacks.
-                        void item.hidden
+                        keep(item.hidden)
                     },
                 },
                 setRead: {
@@ -153,7 +154,7 @@ export async function schemaTypeContracts() {
     const hidden: Input = { ...invoice, hidden: 'injected' }
     // @ts-expect-error Globally required source is required on every kind.
     const commonMissing: Input = { type: 'invoice', title: 'Invoice', amount: '12' }
-    void [missing, wrongInput, unknown, hidden, commonMissing]
+    keep(missing, wrongInput, unknown, hidden, commonMissing)
     const sent = await typedAuth.api.sendNotification({
         body: {
             recipients: ['one'],
@@ -217,7 +218,7 @@ export async function schemaTypeContracts() {
     if (clientItem?.schemaStatus === 'current' && clientItem.type === 'post') {
         assertType<Equal<typeof clientItem.slug, string>>(true)
         // @ts-expect-error An invoice field is absent from post results.
-        void clientItem.amount
+        keep(clientItem.amount)
         assertType<Equal<typeof clientItem.summary, number | null>>(true)
         clientItem.slug.toUpperCase()
     }
