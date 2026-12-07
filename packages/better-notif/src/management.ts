@@ -5,6 +5,7 @@ import * as z from 'zod'
 
 import type { NotificationFields, NotificationFieldFilters, NotificationTypes, NotificationModel } from './fields'
 import { serverActor } from './lifecycle'
+import { compareId } from './query'
 import { identifier } from './schema'
 import { setState, deleteRecord } from './server'
 import type { NotificationActor } from './types'
@@ -114,11 +115,12 @@ export async function mutateNotifications<TContext, F extends NotificationFields
     actor: NotificationActor = { ...serverActor(), managed: true },
 ): Promise<NotificationBatchResult<F, K>> {
     const where = scope(target, model)
+    const serial = ctx.options.advanced?.database?.generateId === 'serial'
     // Explicit IDs also produce results for missing/foreign records without distinguishing them.
     const candidates = target.ids
         ? [...new Set(target.ids)]
-              .toSorted()
-              .filter((id) => !target.cursor || id > target.cursor)
+              .sort((a, b) => compareId(a, b, serial))
+              .filter((id) => !target.cursor || compareId(id, target.cursor, serial) > 0)
               .slice(0, target.limit + 1)
         : (
               await ctx.adapter.findMany<{ id: string }>({
@@ -142,7 +144,7 @@ export async function mutateNotifications<TContext, F extends NotificationFields
                 continue
             }
             if (operation.field === 'delete') {
-                const result = await deleteRecord(ctx, options, model, row.userId, id, where, actor)
+                const result = await deleteRecord(ctx, options, model, row.userId, id, where, actor, row)
                 results.push(
                     result.deleted ? { id, status: 'deleted', hook: result.hook } : { id, status: 'not_found' },
                 )
@@ -158,6 +160,7 @@ export async function mutateNotifications<TContext, F extends NotificationFields
                 operation.value,
                 where,
                 actor,
+                row,
             )
             results.push({
                 id,

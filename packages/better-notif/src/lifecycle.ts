@@ -48,7 +48,7 @@ export async function before<E extends { headers: Headers }>(
     if (!hook) return
     try {
         const result: unknown = await hook(isolated(event))
-        if (result !== undefined) throw new Error('Unexpected hook result')
+        if (typeof result === 'boolean') throw new Error('Unexpected hook result')
     } catch {
         throw new APIError('INTERNAL_SERVER_ERROR', {
             code: 'NOTIFICATION_HOOK_FAILED',
@@ -56,7 +56,7 @@ export async function before<E extends { headers: Headers }>(
         })
     }
 }
-export async function after<E extends { headers: Headers }>(
+export async function after<E extends { headers: Headers; operation?: string }>(
     ctx: NotificationContext,
     hook: ((event: E) => void | Promise<void>) | undefined,
     event: E,
@@ -64,10 +64,13 @@ export async function after<E extends { headers: Headers }>(
     if (!hook) return 'skipped'
     try {
         const result: unknown = await hook(isolated(event))
-        if (result !== undefined) throw new Error('Unexpected hook result')
+        if (typeof result === 'boolean') throw new Error('Unexpected hook result')
         return 'completed'
-    } catch {
-        ctx.logger.error('Notification after hook failed; the completed operation is not retried')
+    } catch (error) {
+        ctx.logger.error('Notification after hook failed; the completed operation is not retried', {
+            operation: event.operation,
+            error: error instanceof Error ? error.message : 'Unknown error',
+        })
         return 'failed'
     }
 }

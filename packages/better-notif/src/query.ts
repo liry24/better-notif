@@ -1,5 +1,3 @@
-import { Buffer } from 'node:buffer'
-
 import type { Where } from '@better-auth/core/db/adapter'
 import { APIError } from 'better-auth/api'
 import * as z from 'zod'
@@ -10,11 +8,42 @@ import type { NotificationListQuery } from './schema'
 import type { NotificationContext, NotificationList, StoredNotification } from './types'
 
 const cursorSchema = z.tuple([z.iso.datetime(), identifier])
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+function encodeBase64Url(text: string): string {
+    let binary = ''
+    for (const byte of encoder.encode(text)) binary += String.fromCharCode(byte)
+    return btoa(binary).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '')
+}
+
+function decodeBase64Url(encoded: string): string {
+    if (!/^[A-Za-z0-9_-]+$/u.test(encoded)) throw new TypeError('Invalid base64url')
+    const padded = encoded.replace(/-/gu, '+').replace(/_/gu, '/').padEnd(Math.ceil(encoded.length / 4) * 4, '=')
+    const binary = atob(padded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    return decoder.decode(bytes)
+}
+
+export function compareUtf8(a: string, b: string): number {
+    const left = encoder.encode(a)
+    const right = encoder.encode(b)
+    const len = Math.min(left.length, right.length)
+    for (let i = 0; i < len; i++) {
+        if (left[i] !== right[i]) return left[i]! - right[i]!
+    }
+    return left.length - right.length
+}
+
+export function compareId(a: string, b: string, serial: boolean): number {
+    return serial ? Number(a) - Number(b) : compareUtf8(a, b)
+}
 
 function decodeCursor(cursor?: string) {
     if (!cursor) return undefined
     try {
-        const [date, id] = cursorSchema.parse(JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')))
+        const [date, id] = cursorSchema.parse(JSON.parse(decodeBase64Url(cursor)))
         return { createdAt: new Date(date), id }
     } catch {
         throw new APIError('BAD_REQUEST', {
@@ -71,11 +100,7 @@ async function pageRows(ctx: NotificationContext, where: Where[], limit: number,
     const serial = ctx.options.advanced?.database?.generateId === 'serial'
     const complete = older
         .filter((row) => row.createdAt.getTime() > boundary.getTime())
-        .toSorted(
-            (a, b) =>
-                b.createdAt.getTime() - a.createdAt.getTime() ||
-                (serial ? Number(b.id) - Number(a.id) : Buffer.compare(Buffer.from(b.id), Buffer.from(a.id))),
-        )
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || compareId(b.id, a.id, serial))
     const boundaryRows = await fetch(
         [{ field: 'createdAt', value: boundary }],
         'id',
@@ -105,7 +130,7 @@ export async function listNotifications<F extends NotificationFields, K extends 
         hasMore,
         nextCursor:
             hasMore && last
-                ? Buffer.from(JSON.stringify([last.createdAt.toISOString(), last.id])).toString('base64url')
+                ? encodeBase64Url(JSON.stringify([last.createdAt.toISOString(), last.id]))
                 : null,
     }
 }

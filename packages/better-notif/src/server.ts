@@ -5,6 +5,7 @@ import { APIError } from 'better-auth/api'
 import type { NotificationChanges } from './fields'
 import type { NotificationFields, NotificationTypes, NotificationModel } from './fields'
 import { authorize, before, after, serverActor } from './lifecycle'
+import { compareId } from './query'
 import type {
     NotificationActor,
     NotificationCreateContext,
@@ -25,6 +26,15 @@ import type {
     SendNotificationResult,
     StoredNotification,
 } from './types'
+
+function isUniqueConstraintError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false
+    const code = String(Reflect.get(error, 'code') ?? Reflect.get(error, 'errno') ?? '')
+    if (['SQLITE_CONSTRAINT_UNIQUE', 'SQLITE_CONSTRAINT', '23505', '1062', 'ER_DUP_ENTRY', 'P2002'].includes(code))
+        return true
+    const message = error instanceof Error ? error.message : String(error)
+    return /unique constraint|duplicate key|duplicate entry/iu.test(message)
+}
 
 async function related<T extends { id: string }>(
     adapter: NotificationContext['adapter'],
@@ -142,6 +152,7 @@ export async function send<TContext, F extends NotificationFields, K extends Not
     input: SendInput<TContext>,
     actor: NotificationActor = serverActor(),
 ): Promise<SendNotificationResult<F, K>> {
+    const serial = ctx.options.advanced?.database?.generateId === 'serial'
     const ids =
         input.recipients === 'all'
             ? (
@@ -154,8 +165,8 @@ export async function send<TContext, F extends NotificationFields, K extends Not
                   })
               ).map((user) => user.id)
             : [...new Set(input.recipients)]
-                  .toSorted()
-                  .filter((id) => input.cursor === undefined || id > input.cursor)
+                  .sort((a, b) => compareId(a, b, serial))
+                  .filter((id) => input.cursor === undefined || compareId(id, input.cursor, serial) > 0)
                   .slice(0, input.limit + 1)
     const results: RecipientResult<F, K>[] = []
     // Scan at most 100 candidates per call; use application jobs and ID batches for large audiences.
@@ -243,10 +254,12 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
             },
         })
     } catch (error) {
-        const winner = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
-        if (winner) {
-            if (options.access?.create) await authorize(options.access.create, await event(winner))
-            return duplicate(winner, input.contentHash, model)
+        if (isUniqueConstraintError(error)) {
+            const winner = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
+            if (winner) {
+                if (options.access?.create) await authorize(options.access.create, await event(winner))
+                return duplicate(winner, input.contentHash, model)
+            }
         }
         throw error
     }
@@ -294,21 +307,25 @@ export async function setState<TContext, F extends NotificationFields, K extends
     value: boolean,
     conditions: Where[] = [],
     actor: NotificationActor = serverActor(),
+    prefetched?: StoredNotification,
 ) {
     // Filters guard selection and the write; the saved state may no longer match them.
     const where: Where[] = [
         { field: 'id', value: id },
         { field: 'userId', value: userId },
     ]
-    const previous = await ctx.adapter.findOne<StoredNotification>({
-        model: 'notification',
-        where: [...where, ...conditions],
-    })
+    const previous =
+        prefetched ??
+        (await ctx.adapter.findOne<StoredNotification>({
+            model: 'notification',
+            where: [...where, ...conditions],
+        }))
     if (!previous)
         throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found' })
     const record = await model.present(previous)
     const timestamp = value ? new Date() : null
     let hook: HookStatus = 'skipped'
+    let updated: Notification<F, K> | undefined
     const apply = async <O extends 'setRead' | 'setArchived'>(
         operation: O,
         changes: NotificationMutationContext<F, K, O>['changes'],
@@ -333,8 +350,8 @@ export async function setState<TContext, F extends NotificationFields, K extends
             update: { [field]: timestamp },
         })
         if (changed) {
-            const saved = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
-            if (saved) hook = await after(ctx, hooks?.after, { ...event, record: await model.present(saved) })
+            updated = await model.present({ ...previous, [field]: timestamp })
+            hook = await after(ctx, hooks?.after, { ...event, record: updated })
         }
         return changed
     }
@@ -347,9 +364,11 @@ export async function setState<TContext, F extends NotificationFields, K extends
                   options.access?.setArchived,
                   options.hooks?.setArchived,
               )
+    if (changed > 0 && updated) return { notification: updated, changed: true, hook }
+    if ((previous[field] !== null) === value) return { notification: record, changed: false, hook }
     const row = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
     if (!row) throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found' })
-    return { notification: await model.present(row), changed: changed > 0, hook }
+    return { notification: await model.present(row), changed: false, hook }
 }
 export async function deleteRecord<TContext, F extends NotificationFields, K extends NotificationTypes>(
     ctx: NotificationContext,
@@ -359,9 +378,10 @@ export async function deleteRecord<TContext, F extends NotificationFields, K ext
     id: string,
     conditions: Where[] = [],
     actor: NotificationActor = serverActor(),
+    prefetched?: StoredNotification,
 ) {
     const where: Where[] = [{ field: 'id', value: id }, { field: 'userId', value: userId }, ...conditions]
-    const row = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
+    const row = prefetched ?? (await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where }))
     if (!row) return { deleted: false, hook: 'skipped' as HookStatus }
     const record = await model.present(row)
     const event: NotificationMutationContext<F, K, 'delete'> & { previous: typeof record } = {
