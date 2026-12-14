@@ -8,10 +8,9 @@ import {
 } from './transport'
 
 function isNotificationRequest(request: { url: string | URL; baseURL?: string | undefined }): boolean {
-    const origin =
+    const hasOrigin =
         typeof location !== 'undefined' && typeof location.origin === 'string' && location.origin !== 'null'
-            ? location.origin
-            : 'http://notification.invalid'
+    const origin = hasOrigin ? location.origin : 'http://notification.invalid'
     let url: URL
     try {
         url = new URL(request.url, origin)
@@ -19,7 +18,7 @@ function isNotificationRequest(request: { url: string | URL; baseURL?: string | 
         return false
     }
     const pathname = url.pathname.replace(/\/$/u, '')
-    if (request.baseURL) {
+    if (request.baseURL !== undefined && request.baseURL !== '') {
         let base: URL
         try {
             base = new URL(request.baseURL, origin)
@@ -27,11 +26,16 @@ function isNotificationRequest(request: { url: string | URL; baseURL?: string | 
             return false
         }
         const prefix = base.pathname.replace(/\/$/u, '')
-        return (
-            url.origin === base.origin &&
-            pathname.startsWith(prefix) &&
-            isNotificationPath(pathname.slice(prefix.length))
-        )
+        const isAbsoluteBase = /^[a-zA-Z][a-zA-Z\d+.-]*:|^\/\//u.test(request.baseURL.trim())
+        if (isAbsoluteBase || hasOrigin) {
+            return (
+                url.origin === base.origin &&
+                pathname.startsWith(prefix) &&
+                isNotificationPath(pathname.slice(prefix.length))
+            )
+        }
+        if (typeof request.url === 'string' && request.url.trimStart().startsWith('//')) return false
+        return pathname.startsWith(prefix) && isNotificationPath(pathname.slice(prefix.length))
     }
     if (url.origin !== origin) return false
     const index = pathname.lastIndexOf('/notification/')

@@ -1,6 +1,7 @@
 import { APIError } from 'better-auth/api'
 import { afterEach, expect, it, vi } from 'vite-plus/test'
 
+import { allowAllScope, isCurrentNotification, scopeIn } from '../../packages/better-notif/src/index'
 import { setup } from '../utils'
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -489,4 +490,42 @@ it('rethrows APIError from access policies and before hooks, fails closed on non
     await expect(
         app.auth.api.setNotificationRead({ headers: user.headers, body: { id: id2, read: true } }),
     ).rejects.toMatchObject({ body: { code: 'NOTIFICATION_HOOK_FAILED' } })
+})
+
+it('supports allowAllScope and scopeIn in declarative list access', async () => {
+    const allowApp = await setup({ access: { list: () => allowAllScope } })
+    cleanups.push(allowApp.close)
+    const allowUser = await allowApp.user()
+    await allowApp.auth.api.sendNotification({
+        body: { recipients: [allowUser.id], idempotencyKey: 'allow-1', notification: { type: 'event' } },
+    })
+    expect((await allowApp.auth.api.listNotifications({ headers: allowUser.headers, query: {} })).total).toBe(1)
+
+    let allowedCategories: string[] = ['news', 'alerts', 'news']
+    const scopeApp = await setup({
+        fields: { category: { type: 'string' } },
+        access: { list: () => scopeIn('category', allowedCategories) },
+    })
+    cleanups.push(scopeApp.close)
+    const scopeUser = await scopeApp.user()
+    for (const category of ['news', 'alerts', 'muted']) {
+        await scopeApp.auth.api.sendNotification({
+            body: {
+                recipients: [scopeUser.id],
+                idempotencyKey: `cat-${category}`,
+                notification: { type: 'event', category },
+            },
+        })
+    }
+    const filtered = await scopeApp.auth.api.listNotifications({ headers: scopeUser.headers, query: {} })
+    expect(filtered.total).toBe(2)
+    expect(
+        filtered.notifications
+            .filter(isCurrentNotification)
+            .map((n) => n.category)
+            .toSorted((a, b) => a.localeCompare(b)),
+    ).toEqual(['alerts', 'news'])
+
+    allowedCategories = []
+    expect((await scopeApp.request('/notification/list', scopeUser.headers)).status).toBe(403)
 })

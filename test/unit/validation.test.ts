@@ -3,9 +3,9 @@ import * as z from 'zod'
 
 import { isCurrentNotification as clientIsCurrentNotification } from '../../packages/better-notif/src/client'
 import { createNotificationModel } from '../../packages/better-notif/src/fields'
-import { isCurrentNotification } from '../../packages/better-notif/src/index'
+import { allowAllScope, isCurrentNotification, matchNotification, scopeIn } from '../../packages/better-notif/src/index'
 import { contentSchema, listQuerySchema } from '../../packages/better-notif/src/schema'
-import type { StoredNotification } from '../../packages/better-notif/src/types'
+import type { Notification, StoredNotification } from '../../packages/better-notif/src/types'
 
 it('marks absent and null globally required output fields as legacy in retained records', async () => {
     const model = createNotificationModel(
@@ -207,4 +207,98 @@ it('normalizes plain-object undefined properties in JSON fields and rejects inva
         archivedAt: null,
     })
     expect(legacyOut).toMatchObject({ schemaStatus: 'legacy', transformed: null })
+})
+
+it('passes null through for required: false fields with validators and normalizes invalid legacy dates', async () => {
+    const model = createNotificationModel(
+        {
+            summary: { type: 'string', required: false, validate: z.string().trim().min(1) },
+            requiredText: { type: 'string', required: true, validate: z.string() },
+            dueAt: { type: 'date', required: false },
+        },
+        undefined,
+    )
+    const preparedNull = await model.prepare({ type: 'event', summary: null, requiredText: 'ok', dueAt: null })
+    expect(preparedNull.content).toMatchObject({ summary: null, requiredText: 'ok', dueAt: null })
+
+    const preparedTrimmed = await model.prepare({ type: 'event', summary: '  hello  ', requiredText: 'ok' })
+    expect(preparedTrimmed.content).toMatchObject({ summary: 'hello', requiredText: 'ok', dueAt: null })
+
+    await expect(model.prepare({ type: 'event', summary: '   ', requiredText: 'ok' })).rejects.toMatchObject({
+        body: { code: 'NOTIFICATION_INVALID_FIELDS' },
+    })
+    await expect(
+        model.prepare({ type: 'event', summary: null, requiredText: null as unknown as string }),
+    ).rejects.toMatchObject({ body: { code: 'NOTIFICATION_INVALID_FIELDS' } })
+
+    const badDateRow: StoredNotification = {
+        id: 'bad-date',
+        userId: 'user',
+        idempotencyKey: 'bad-date',
+        type: 'event',
+        summary: 'ok',
+        requiredText: 'ok',
+        dueAt: 'not-a-date',
+        createdAt: new Date(),
+        readAt: null,
+        archivedAt: null,
+    }
+    expect(await model.present(badDateRow)).toMatchObject({ schemaStatus: 'legacy', dueAt: null })
+    expect(await model.present({ ...badDateRow, dueAt: new Date(Number.NaN) })).toMatchObject({
+        schemaStatus: 'legacy',
+        dueAt: null,
+    })
+})
+
+it('provides allowAllScope, scopeIn, 2-arg isCurrentNotification, and matchNotification', () => {
+    const model = createNotificationModel({ category: { type: 'string' } }, undefined)
+    expect(Object.isFrozen(allowAllScope)).toBe(true)
+    expect(Object.isFrozen(allowAllScope.where)).toBe(true)
+    expect(model.scopeWhere(allowAllScope)).toEqual([])
+    expect(scopeIn('category', [])).toBe(false)
+    expect(scopeIn('category', ['a', 'b', 'a'])).toEqual({
+        where: [{ field: 'category', operator: 'in', value: ['a', 'b'] }],
+    })
+    expect(model.scopeWhere(scopeIn('category', ['a', 'b', 'a']))).toEqual([
+        { field: 'category', operator: 'in', value: ['a', 'b'], connector: 'AND' },
+    ])
+
+    const closedTypes = {
+        a: { fields: { count: { type: 'number' } } },
+        b: { fields: { label: { type: 'string' } } },
+    } as const
+    type Closed = Notification<{}, typeof closedTypes>
+    const base = {
+        id: 'n1',
+        userId: 'u1',
+        createdAt: new Date(),
+        readAt: null,
+        archivedAt: null,
+    }
+    const items: Closed[] = [
+        { ...base, schemaStatus: 'current', type: 'a', count: 5 },
+        { ...base, schemaStatus: 'current', type: 'b', label: 'hi' },
+        { ...base, schemaStatus: 'legacy', type: 'old' },
+    ]
+    expect(items.filter(isCurrentNotification)).toHaveLength(2)
+    expect(isCurrentNotification(items[0]!, 'a')).toBe(true)
+    expect(isCurrentNotification(items[0]!, 'b')).toBe(false)
+    expect(isCurrentNotification(items[2]!, 'a')).toBe(false)
+    expect(
+        items.map((item) => matchNotification(item, { a: (x) => x.count, b: (x) => x.label, legacy: (x) => x.type })),
+    ).toEqual([5, 'hi', 'old'])
+
+    const openItems: Notification<{ tag: { type: 'string' } }>[] = [
+        { ...base, schemaStatus: 'current', type: 'known', tag: 'one' },
+        { ...base, schemaStatus: 'current', type: 'other', tag: 'two' },
+        { ...base, schemaStatus: 'legacy', type: 'old' },
+    ]
+    expect(
+        openItems.map((item) =>
+            matchNotification(item, {
+                known: (x) => `known:${x.tag}`,
+                legacy: (x) => `legacy:${x.type}`,
+            }),
+        ),
+    ).toEqual(['known:one', 'legacy:other', 'legacy:old'])
 })

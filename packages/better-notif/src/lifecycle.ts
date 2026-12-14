@@ -3,6 +3,7 @@ import { APIError } from 'better-auth/api'
 
 import type {
     NotificationActor,
+    NotificationAfterHook,
     NotificationContext,
     NotificationHookResult,
     NotificationListContext,
@@ -37,7 +38,7 @@ export async function reportHookError(
         operation: NotificationOperation
         id: string | null
         userId: string
-        hook: string
+        hook: NotificationAfterHook
         error: unknown
     },
 ) {
@@ -93,7 +94,7 @@ export async function after<
     ctx: NotificationContext,
     hook: ((event: E) => void | Promise<void>) | undefined,
     event: E,
-    hookName: string,
+    hookName: NotificationAfterHook,
     onHookError?: NotificationOptions['onHookError'],
 ): Promise<NotificationHookResult> {
     if (!hook) return { status: 'skipped', failed: [] }

@@ -30,13 +30,22 @@ function decodeBase64Url(encoded: string): string {
 }
 
 export function compareUtf8(a: string, b: string): number {
-    const left = encoder.encode(a)
-    const right = encoder.encode(b)
-    const len = Math.min(left.length, right.length)
+    const len = Math.min(a.length, b.length)
     for (let i = 0; i < len; i++) {
-        if (left[i] !== right[i]) return left[i]! - right[i]!
+        const ca = a.charCodeAt(i)
+        const cb = b.charCodeAt(i)
+        if (ca !== cb) {
+            if (ca < 0xd800 && cb < 0xd800) return ca - cb
+            const left = encoder.encode(a)
+            const right = encoder.encode(b)
+            const byteLen = Math.min(left.length, right.length)
+            for (let j = 0; j < byteLen; j++) {
+                if (left[j] !== right[j]) return left[j]! - right[j]!
+            }
+            return left.length - right.length
+        }
     }
-    return left.length - right.length
+    return a.length - b.length
 }
 
 export function compareId(a: string, b: string, serial: boolean): number {

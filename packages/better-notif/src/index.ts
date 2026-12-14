@@ -46,10 +46,25 @@ export type {
 import type { NotificationOptions, RecipientFilter } from './types'
 
 export type { NotificationListQuery } from './schema'
-export { isCurrentNotification } from './types'
+export { notificationDateHeader } from './transport'
+export { allowAllScope, scopeIn } from './fields'
+export {
+    iterateSendNotification,
+    drainSendNotification,
+    type DrainSendSummary,
+    type SendIterationControl,
+    type SendNotificationBody,
+    type SendNotificationCallInput,
+} from './delivery'
+export { isCurrentNotification, matchNotification } from './types'
 export type {
     CurrentNotification,
+    InferCurrentNotification,
+    InferLegacyNotification,
+    InferNotification,
+    InferNotificationInput,
     LegacyNotification,
+    NotificationAfterHook,
     NotificationHookResult,
     NotificationHookStatus,
     Notification,

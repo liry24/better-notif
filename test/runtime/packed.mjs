@@ -85,8 +85,9 @@ import Database from 'better-sqlite3'
 import { betterAuth } from 'better-auth'
 import { createAuthClient } from 'better-auth/client'
 import { getMigrations } from 'better-auth/db/migration'
-import { isCurrentNotification, notification } from 'better-notif'
-import { isCurrentNotification as clientIsCurrentNotification, notificationClient } from 'better-notif/client'
+import { allowAllScope, drainSendNotification, isCurrentNotification, iterateSendNotification, matchNotification, notification, notificationDateHeader, scopeIn } from 'better-notif'
+import { isCurrentNotification as clientIsCurrentNotification, matchNotification as clientMatchNotification, notificationClient, notificationDateHeader as clientDateHeader } from 'better-notif/client'
+import { inboxActionField, inboxFields, isSafeNotificationHref, safeHrefSchema } from 'better-notif/presets'
 import * as z from 'zod'
 import * as v from 'valibot'
 const database = new Database(':memory:')
@@ -94,7 +95,7 @@ let createdHooks = 0
 let createAllowed = true
 let createChecks = 0
 let createBefore = 0
-const auth = betterAuth({ database, baseURL: 'http://localhost:3000', secret: 'runtime-notification-secret-more-than-thirty-two-characters', emailAndPassword: { enabled: true }, advanced: { disableOriginCheck: false, disableCSRFCheck: false }, logger: { disabled: true }, plugins: [notification({ fields: { label: { type: 'string', required: false }, metadata: { type: 'json', required: false, validator: { input: z.object({ values: z.array(z.string()) }) } }, timestamps: { type: 'string[]', required: false }, dueAt: { type: 'date', required: false }, displayDate: { type: 'date', required: false, validator: { output: z.date().transform((date) => date.toISOString()) } }, computedDate: { type: 'string', required: false, validator: { output: v.pipe(v.string(), v.transform((value) => new Date(value))) } } }, types: { invoice: { fields: { amount: { type: 'number', validator: { input: z.string().transform(Number) } } } }, post: { fields: { slug: { type: 'string', validator: { input: v.pipe(v.string(), v.trim()) } } } } }, list: { filters: ['amount', 'slug'] }, access: { create: () => { createChecks++; return createAllowed }, list: () => ({ where: [] }) }, hooks: { create: { before: () => { createBefore++ }, after: ({ record: item }) => { createdHooks++; if (item.type === 'invoice') assert.equal(item.amount, 42) } } } })] })
+const auth = betterAuth({ database, baseURL: 'http://localhost:3000', secret: 'runtime-notification-secret-more-than-thirty-two-characters', emailAndPassword: { enabled: true }, advanced: { disableOriginCheck: false, disableCSRFCheck: false }, logger: { disabled: true }, plugins: [notification({ recipient: { accounts: false, sessions: false }, fields: { ...inboxFields(), ...inboxActionField(), label: { type: 'string', required: false }, metadata: { type: 'json', required: false, validator: { input: z.object({ values: z.array(z.string()) }) } }, timestamps: { type: 'string[]', required: false }, dueAt: { type: 'date', required: false }, displayDate: { type: 'date', required: false, validator: { output: z.date().transform((date) => date.toISOString()) } }, computedDate: { type: 'string', required: false, validator: { output: v.pipe(v.string(), v.transform((value) => new Date(value))) } } }, types: { invoice: { fields: { amount: { type: 'number', validator: { input: z.string().transform(Number) } } } }, post: { fields: { slug: { type: 'string', validator: { input: v.pipe(v.string(), v.trim()) } } } } }, list: { filters: ['amount', 'slug'] }, access: { create: () => { createChecks++; return createAllowed }, list: () => allowAllScope }, hooks: { create: { before: () => { createBefore++ }, after: ({ record: item }) => { createdHooks++; if (item.type === 'invoice') assert.equal(item.amount, 42) } } } })] })
 await (await getMigrations(auth.options)).runMigrations()
 const registered = await auth.api.signUpEmail({ body: { name: 'Consumer', email: 'consumer@example.com', password: 'a-long-consumer-password' }, asResponse: true })
 assert.equal(registered.status, 200)
@@ -104,23 +105,40 @@ const headers = { cookie, origin: 'http://localhost:3000' }
 const iso = '2026-01-01T00:00:00.000Z'
 const precise = '2026-01-01T00:00:00.123456Z'
 const strings = [iso, precise, '2026-01-01T09:00:00+09:00']
-const body = { recipients: [signup.user.id], idempotencyKey: 'invoice', notification: { type: 'invoice', amount: '42', label: precise, metadata: { values: strings }, timestamps: strings, dueAt: new Date(iso), displayDate: new Date(iso), computedDate: iso } }
+const body = { recipients: [signup.user.id], idempotencyKey: 'invoice', notification: { type: 'invoice', title: 'Invoice ready', body: null, href: '/invoices/42', amount: '42', label: precise, metadata: { values: strings }, timestamps: strings, dueAt: new Date(iso), displayDate: new Date(iso), computedDate: iso } }
 const first = (await auth.api.sendNotification({ body })).results[0]
 assert.equal(first.status, 'created')
 assert.deepEqual(first.hooks, { status: 'completed', failed: [] })
-assert(isCurrentNotification(first.notification))
+assert(isCurrentNotification(first.notification, 'invoice'))
 assert.equal(first.notification.amount, 42)
+assert.equal(first.notification.body, null)
+assert.equal(first.notification.href, '/invoices/42')
+assert.equal(matchNotification(first.notification, { invoice: (n) => n.amount, post: () => -1, legacy: () => -2 }), 42)
+assert.equal(notificationDateHeader, 'x-better-notif-date-paths')
+assert.equal(clientDateHeader, 'x-better-notif-date-paths')
+assert.equal(isSafeNotificationHref('/safe'), true)
+assert.equal(isSafeNotificationHref('javascript:alert(1)'), false)
+assert.equal((await safeHrefSchema['~standard'].validate(' /safe ')).value, '/safe')
+assert.deepEqual(scopeIn('type', ['invoice', 'invoice']), { where: [{ field: 'type', operator: 'in', value: ['invoice'] }] })
+assert.equal(scopeIn('type', []), false)
 assert.equal((await auth.api.sendNotification({ body })).results[0].status, 'duplicate')
 assert.equal(createdHooks, 1)
 assert.equal(database.prepare('SELECT amount FROM notification').get().amount, 42)
-await assert.rejects(auth.api.sendNotification({ body: { ...body, notification: { type: 'invoice', amount: 'not-a-number' } } }))
-await assert.rejects(auth.api.sendNotification({ body: { ...body, notification: { type: 'post', slug: 123 } } }))
-const post = (await auth.api.sendNotification({ body: { ...body, idempotencyKey: 'post', notification: { type: 'post', slug: ' hello ' } } })).results[0]
+await assert.rejects(auth.api.sendNotification({ body: { ...body, notification: { type: 'invoice', title: 'Bad', amount: 'not-a-number' } } }))
+await assert.rejects(auth.api.sendNotification({ body: { ...body, notification: { type: 'post', title: 'Bad', slug: 123 } } }))
+const postNotification = { type: 'post', title: 'Post ready', slug: ' hello ', actions: [{ label: 'View', href: '/posts/1' }] }
+const post = (await auth.api.sendNotification({ body: { ...body, idempotencyKey: 'post', notification: postNotification } })).results[0]
 assert.equal(post.status, 'created')
 assert.equal(post.notification.slug, 'hello')
+assert.deepEqual(post.notification.actions, [{ label: 'View', href: '/posts/1' }])
+const drained = await drainSendNotification(auth.api.sendNotification, { recipients: [signup.user.id], idempotencyKey: 'post', notification: postNotification })
+assert.equal(drained.counts.duplicate, 1)
+let iterCount = 0
+for await (const page of iterateSendNotification(auth.api.sendNotification, { recipients: [signup.user.id], idempotencyKey: 'post', notification: postNotification })) { iterCount += page.results.length }
+assert.equal(iterCount, 1)
 assert.equal(createdHooks, 2)
 assert.equal(createBefore, 2)
-assert.equal(createChecks, 3)
+assert.equal(createChecks, 5)
 createAllowed = false
 assert.equal((await auth.api.sendNotification({ body })).results[0].error.code, 'NOTIFICATION_ACCESS_DENIED')
 assert.equal(createBefore, 2)
@@ -145,6 +163,7 @@ await Promise.all([invoiceView.refetch(), postView.refetch()])
 assert.equal(invoiceView.notifications.get().data.total, 1)
 const transported = invoiceView.notifications.get().data.notifications[0]
 assert(clientIsCurrentNotification(transported))
+assert.equal(clientMatchNotification(transported, { invoice: (n) => n.amount, post: () => -1, legacy: () => -2 }), 42)
 assert.equal(transported.schemaStatus, 'current')
 assert.equal(transported.label, precise)
 assert.deepEqual(transported.metadata, { values: strings })

@@ -8,22 +8,56 @@ import * as z from 'zod'
 
 import {
     isCurrentNotification as clientIsCurrentNotification,
+    matchNotification as clientMatchNotification,
     notificationClient,
+    notificationDateHeader as clientDateHeader,
 } from '../packages/better-notif/src/client'
 import type {
     CurrentNotification as ClientCurrentNotification,
+    InferCurrentNotification as ClientInferCurrentNotification,
+    InferLegacyNotification as ClientInferLegacyNotification,
+    InferNotification as ClientInferNotification,
+    InferNotificationInput as ClientInferNotificationInput,
     LegacyNotification as ClientLegacyNotification,
 } from '../packages/better-notif/src/client'
-import { isCurrentNotification, notification } from '../packages/better-notif/src/index'
+import {
+    allowAllScope,
+    drainSendNotification,
+    isCurrentNotification,
+    iterateSendNotification,
+    matchNotification,
+    notification,
+    notificationDateHeader,
+    scopeIn,
+} from '../packages/better-notif/src/index'
 import type {
     CurrentNotification,
+    DrainSendSummary,
+    InferCurrentNotification,
+    InferLegacyNotification,
+    InferNotification,
+    InferNotificationInput,
     LegacyNotification,
+    Notification,
+    NotificationAfterHook,
+    NotificationField,
+    NotificationFieldFilters,
     NotificationFields,
+    NotificationFilter,
     NotificationHookResult,
     NotificationInput,
+    NotificationListQuery,
     NotificationOperation,
     NotificationTypes,
+    UserNotificationQuery,
 } from '../packages/better-notif/src/index'
+import {
+    inboxActionField,
+    inboxFields,
+    isSafeNotificationHref,
+    safeHrefSchema,
+    type NotificationAction,
+} from '../packages/better-notif/src/presets'
 
 type IsAny<T> = 0 extends 1 & T ? true : false
 type Concrete<T> = IsAny<T> extends true ? false : unknown extends T ? false : true
@@ -362,7 +396,7 @@ export function callbackTypeContracts() {
             assertType<Equal<typeof operation, NotificationOperation>>(true)
             assertType<Equal<typeof id, string | null>>(true)
             assertType<Equal<typeof userId, string>>(true)
-            assertType<Equal<typeof hook, string>>(true)
+            assertType<Equal<typeof hook, NotificationAfterHook>>(true)
             assertType<Equal<typeof error, unknown>>(true)
         },
     })
@@ -388,4 +422,173 @@ export function callbackTypeContracts() {
         fields: { title: { type: 'string' } },
         access: { list: () => ({ where: [{ field: 'title', value: 'x' }] }) },
     })
+    notification({
+        recipient: { accounts: false, sessions: false },
+        access: { list: () => allowAllScope },
+    })
+    notification({
+        fields: { category: { type: 'string' } },
+        access: { list: () => scopeIn('category', ['a', 'b']) },
+    })
+}
+
+export async function typeExtractionAndUxContracts() {
+    const typedPlugin = notification({ fields, types })
+    const typedClientPlugin = notificationClient<typeof typedAuth>()
+    const openPlugin = notification({
+        fields: { ...inboxFields(), ...inboxActionField() },
+    })
+    const openAuth = betterAuth({ plugins: [openPlugin] })
+
+    assertType<Equal<typeof notificationDateHeader, 'x-better-notif-date-paths'>>(true)
+    assertType<Equal<typeof clientDateHeader, 'x-better-notif-date-paths'>>(true)
+
+    assertType<Equal<InferNotification<typeof typedAuth>, Notification<typeof fields, typeof types>>>(true)
+    assertType<Equal<InferNotification<typeof typedPlugin>, Notification<typeof fields, typeof types>>>(true)
+    assertType<Equal<InferNotification<typeof typedClientPlugin>, Notification<typeof fields, typeof types>>>(true)
+    assertType<Equal<InferNotification<typeof typedClient>, Notification<typeof fields, typeof types>>>(true)
+    assertType<Equal<InferNotification<typeof typedReact>, Notification<typeof fields, typeof types>>>(true)
+    assertType<Equal<InferNotification<typeof typedVue>, Notification<typeof fields, typeof types>>>(true)
+    assertType<Equal<ClientInferNotification<typeof typedClient>, Notification<typeof fields, typeof types>>>(true)
+
+    assertType<Equal<InferCurrentNotification<typeof typedAuth>, CurrentNotification<typeof fields, typeof types>>>(
+        true,
+    )
+    assertType<
+        Equal<
+            InferCurrentNotification<typeof typedAuth, 'invoice'>,
+            Extract<CurrentNotification<typeof fields, typeof types>, { type: 'invoice' }>
+        >
+    >(true)
+    assertType<
+        Equal<
+            ClientInferCurrentNotification<typeof typedClient, 'post'>,
+            Extract<CurrentNotification<typeof fields, typeof types>, { type: 'post' }>
+        >
+    >(true)
+    assertType<Equal<InferLegacyNotification<typeof typedAuth>, LegacyNotification<typeof fields, typeof types>>>(true)
+    assertType<
+        Equal<ClientInferLegacyNotification<typeof typedClient>, LegacyNotification<typeof fields, typeof types>>
+    >(true)
+    assertType<Equal<InferNotificationInput<typeof typedAuth>, NotificationInput<typeof fields, typeof types>>>(true)
+    assertType<Equal<InferNotificationInput<typeof typedPlugin>, NotificationInput<typeof fields, typeof types>>>(true)
+    assertType<
+        Equal<ClientInferNotificationInput<typeof typedClientPlugin>, NotificationInput<typeof fields, typeof types>>
+    >(true)
+
+    // Clean fallbacks for minimal plugin markers
+    assertType<Equal<InferNotification<{ id: 'notification' }>, Notification>>(true)
+    assertType<Equal<InferNotification<{ $InferServerPlugin: { id: 'notification' } }>, Notification>>(true)
+    assertType<Equal<InferNotification<{ options: { plugins: [] } }>, Notification>>(true)
+    assertType<Equal<InferNotificationInput<{ id: 'notification' }>, NotificationInput>>(true)
+
+    // Preset types & required:false null passthrough
+    const presetInput: InferNotificationInput<typeof openAuth> = {
+        type: 'announcement',
+        title: 'Hello',
+        body: null,
+        href: null,
+        actions: [{ label: 'Open', href: '/home' }],
+    }
+    const nullableInput: Input = {
+        type: 'post',
+        slug: 'ok',
+        source: 'app',
+        nativeAmount: null,
+        summary: null,
+    }
+    const actionCheck: NotificationAction = { label: 'Go', href: '/go' }
+    const hrefFieldCheck = { type: 'string', validate: safeHrefSchema } satisfies NotificationField
+    const hrefAuth = betterAuth({ plugins: [notification({ fields: { href: hrefFieldCheck } })] })
+    type HrefNotif = InferCurrentNotification<typeof hrefAuth>
+    assertType<Equal<HrefNotif['href'], string>>(true)
+    keep(presetInput, nullableInput, actionCheck, isSafeNotificationHref('/ok'))
+
+    // 2-arg isCurrentNotification & matchNotification
+    const sample = {} as InferNotification<typeof typedAuth>
+    if (isCurrentNotification(sample, 'invoice')) {
+        assertType<Equal<typeof sample.amount, number>>(true)
+        sample.amount.toFixed()
+    }
+    // @ts-expect-error Invalid closed notification type literal.
+    isCurrentNotification(sample, 'unknown')
+    // @ts-expect-error Direct numeric argument is rejected.
+    isCurrentNotification(sample, 0)
+
+    const matchedClosed = matchNotification(sample, {
+        invoice: (item) => item.amount,
+        post: (item) => item.slug.length,
+        legacy: (item) => item.type.length,
+    })
+    assertType<Equal<typeof matchedClosed, number>>(true)
+    clientMatchNotification(sample, {
+        invoice: (item) => item.amount,
+        post: (item) => item.slug,
+        legacy: () => null,
+    })
+    // @ts-expect-error Exhaustive closed match requires every declared type.
+    matchNotification(sample, { invoice: () => 1, legacy: () => 0 })
+    // @ts-expect-error Exhaustive closed match requires legacy handler.
+    matchNotification(sample, { invoice: () => 1, post: () => 2 })
+
+    const openItem = {} as InferNotification<typeof openAuth>
+    if (isCurrentNotification(openItem, 'announcement')) {
+        assertType<Equal<typeof openItem.type, 'announcement'>>(true)
+        assertType<Equal<typeof openItem.title, string>>(true)
+        assertType<Equal<typeof openItem.actions, NotificationAction[]>>(true)
+    }
+    const matchedOpen = matchNotification(openItem, {
+        announcement: (item) => item.title,
+        legacy: (item) => item.type,
+    })
+    assertType<Equal<typeof matchedOpen, string>>(true)
+    // @ts-expect-error Open notification match requires legacy handler.
+    matchNotification(openItem, { announcement: (item) => item.title })
+
+    // exactOptionalPropertyTypes compatibility on public query/filter types
+    const listQuery: NotificationListQuery<typeof fields> = {
+        cursor: undefined,
+        type: undefined,
+        limit: undefined,
+        read: undefined,
+        archived: undefined,
+        fields: undefined,
+    }
+    const filterFields: NotificationFieldFilters<typeof fields> = {
+        source: undefined,
+        priority: undefined,
+    }
+    const mgmtFilter: NotificationFilter<typeof fields> = {
+        type: undefined,
+        read: undefined,
+        archived: undefined,
+        createdBefore: undefined,
+        fields: undefined,
+    }
+    const mgmtQuery: UserNotificationQuery<typeof fields> = {
+        userIds: 'all',
+        ids: undefined,
+        cursor: undefined,
+        limit: undefined,
+        filter: undefined,
+    }
+    keep(listQuery, filterFields, mgmtFilter, mgmtQuery)
+
+    // Delivery helpers with typedAuth.api.sendNotification
+    for await (const page of iterateSendNotification(typedAuth.api.sendNotification, {
+        recipients: ['u1', 'u2'],
+        idempotencyKey: 'iter',
+        notification: { type: 'invoice', amount: '12', source: 'app' },
+        limit: undefined,
+        cursor: undefined,
+        filter: ({ context }) => context?.organizationId === 'org',
+    })) {
+        assertType<Concrete<typeof page>>(true)
+    }
+    const summary = await drainSendNotification(typedAuth.api.sendNotification, {
+        recipients: 'all',
+        idempotencyKey: 'drain',
+        notification: { type: 'post', slug: 'hi', source: 'app' },
+    })
+    assertType<Equal<typeof summary, DrainSendSummary>>(true)
 }

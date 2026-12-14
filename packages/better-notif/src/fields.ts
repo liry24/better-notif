@@ -8,7 +8,7 @@ import { contentSchema, identifier, schema as baseSchema } from './schema'
 import type { BaseContent, BaseInput } from './schema'
 import type { Notification, StoredNotification } from './types'
 
-export type NotificationField = DBFieldAttribute & { validate?: StandardSchemaV1 }
+export type NotificationField = DBFieldAttribute & { validate?: StandardSchemaV1 | undefined }
 export type NotificationFields = Record<string, NotificationField>
 export type NotificationFilterField<F extends NotificationFields> = {
     [N in keyof F & string]: F[N]['returned'] extends false
@@ -21,11 +21,15 @@ export type NotificationFilterField<F extends NotificationFields> = {
 }[keyof F & string]
 export type NotificationFieldFilters<F extends NotificationFields = {}> = keyof F extends never
     ? Record<string, never>
-    : { [N in NotificationFilterField<F>]?: InferDBValueType<F[N]['type']> | null }
-export type NotificationTypes = Record<string, { fields?: NotificationFields }>
+    : { [N in NotificationFilterField<F>]?: InferDBValueType<F[N]['type']> | null | undefined }
+export type NotificationTypes = Record<string, { fields?: NotificationFields | undefined }>
 export interface NotificationSchema {
-    modelName?: string
-    fields?: Partial<Record<keyof typeof baseSchema.notification.fields, Pick<DBFieldAttribute, 'fieldName'>>>
+    modelName?: string | undefined
+    fields?:
+        | Partial<{
+              [K in keyof typeof baseSchema.notification.fields]: Pick<DBFieldAttribute, 'fieldName'> | undefined
+          }>
+        | undefined
 }
 
 type TypeFields<K extends NotificationTypes, T extends keyof K> = K[T] extends {
@@ -43,11 +47,13 @@ export type NotificationFieldsOf<F extends NotificationFields, K extends Notific
     >
 }
 
-type InputValue<A extends NotificationField> = A extends { validate: infer V extends StandardSchemaV1 }
-    ? StandardSchemaV1.InferInput<V>
-    : A extends { validator: { input: infer V extends StandardSchemaV1 } }
-      ? StandardSchemaV1.InferInput<V>
-      : InferDBValueType<A['type']> | (A['required'] extends false ? null : never)
+type InputValue<A extends NotificationField> =
+    | (A extends { validate: infer V extends StandardSchemaV1 }
+          ? StandardSchemaV1.InferInput<V>
+          : A extends { validator: { input: infer V extends StandardSchemaV1 } }
+            ? StandardSchemaV1.InferInput<V>
+            : InferDBValueType<A['type']>)
+    | (A['required'] extends false ? null : never)
 type OutputValue<A extends NotificationField> = A extends { validator: { output: infer V extends StandardSchemaV1 } }
     ? StandardSchemaV1.InferOutput<V>
     : A extends { validate: infer V extends StandardSchemaV1 }
@@ -72,7 +78,9 @@ type RequiredInput<F extends NotificationFields> = {
 type InputFields<F extends NotificationFields> = {
     [N in keyof F as N extends RequiredInput<F> ? N : never]: NonNullable<InputValue<F[N]>>
 } & {
-    [N in keyof F as F[N]['input'] extends false ? never : N extends RequiredInput<F> ? never : N]?: InputValue<F[N]>
+    [N in keyof F as F[N]['input'] extends false ? never : N extends RequiredInput<F> ? never : N]?:
+        | InputValue<F[N]>
+        | undefined
 }
 type OutputFields<F extends NotificationFields> = {
     [N in keyof F as F[N]['returned'] extends false ? never : N]: F[N]['required'] extends false
@@ -279,6 +287,17 @@ const storage = ({
     validate: _validate,
     ...attribute
 }: NotificationField) => attribute
+export const allowAllScope: { readonly where: readonly [] } = Object.freeze({ where: Object.freeze([] as const) })
+
+export function scopeIn<F extends string, V extends string | number>(
+    field: F,
+    values: readonly V[],
+): false | { where: [{ field: F; operator: 'in'; value: V[] }] } {
+    const unique = [...new Set(values)]
+    if (!unique.length) return false
+    return { where: [{ field, operator: 'in', value: unique }] }
+}
+
 const denyScope = (): never => {
     throw new APIError('FORBIDDEN', {
         code: 'NOTIFICATION_ACCESS_DENIED',
@@ -466,7 +485,8 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                 : typeof field.defaultValue === 'function'
                   ? field.defaultValue()
                   : field.defaultValue
-            if (suppliedValue && field.validator?.input) value = await validate(field.validator.input, value)
+            if (suppliedValue && field.validator?.input && !(value == null && field.required === false))
+                value = await validate(field.validator.input, value)
             if (value === null || value === undefined) {
                 if (field.required) invalid(`Required notification field: ${name}`)
                 value = null
@@ -502,6 +522,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                     else value = normalized
                 } else if (!matchesField(value, field)) {
                     current = false
+                    if (field.type === 'date') value = null
                 }
             }
             if (value !== null && field.validator?.output) {

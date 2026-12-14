@@ -7,7 +7,7 @@
             "project": ["*.ts", "test/**/*.ts"]
         },
         "packages/better-notif": {
-            "entry": ["src/{index,client}.ts!"],
+            "entry": ["src/{index,client,presets}.ts!"],
             "ignoreDependencies": ["@arethetypeswrong/cli", "publint"],
             "project": ["src/**/*.ts!", "*.config.ts"]
         }

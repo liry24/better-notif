@@ -13,7 +13,7 @@ export default defineConfig({
             neverBundle: true,
         },
         dts: { sourcemap: false },
-        entry: { index: 'src/index.ts', client: 'src/client.ts' },
+        entry: { index: 'src/index.ts', client: 'src/client.ts', presets: 'src/presets.ts' },
         exports: false,
         format: ['esm'],
         platform: 'neutral',

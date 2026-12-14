@@ -33,14 +33,20 @@ export const userTargetSchema = z.strictObject({
     ...page,
 })
 export const ownBatchSchema = z.strictObject({ ids, ...page })
-export type NotificationFilter<F extends NotificationFields = {}> = Omit<
-    z.input<typeof notificationFilterSchema>,
-    'fields'
-> & { fields?: NotificationFieldFilters<F> }
-export type UserNotificationQuery<F extends NotificationFields = {}> = Omit<
-    z.input<typeof userTargetSchema>,
-    'filter'
-> & { filter?: NotificationFilter<F> }
+export interface NotificationFilter<F extends NotificationFields = {}> {
+    type?: string | undefined
+    read?: 'all' | 'read' | 'unread' | undefined
+    archived?: 'all' | 'archived' | 'unarchived' | undefined
+    createdBefore?: Date | string | undefined
+    fields?: NotificationFieldFilters<F> | undefined
+}
+export interface UserNotificationQuery<F extends NotificationFields = {}> {
+    userIds: string[] | 'all'
+    ids?: string[] | undefined
+    filter?: NotificationFilter<F> | undefined
+    limit?: number | undefined
+    cursor?: string | undefined
+}
 type Target = z.output<typeof userTargetSchema>
 
 export interface NotificationPage<F extends NotificationFields = {}, K extends NotificationTypes = {}> {
@@ -118,25 +124,38 @@ export async function mutateNotifications<TContext, F extends NotificationFields
     const where = scope(target, model)
     const serial = ctx.options.advanced?.database?.generateId === 'serial'
     // Explicit IDs also produce results for missing/foreign records without distinguishing them.
-    const candidates = target.ids
-        ? pageIds(target.ids, target.cursor, target.limit, serial)
-        : (
-              await ctx.adapter.findMany<{ id: string }>({
-                  model: 'notification',
-                  select: ['id'],
-                  where: [
-                      ...where,
-                      ...(target.cursor ? [{ field: 'id', operator: 'gt' as const, value: target.cursor }] : []),
-                  ],
-                  sortBy: { field: 'id', direction: 'asc' },
-                  limit: target.limit + 1,
-              })
-          ).map((row) => row.id)
+    let candidates: string[]
+    let pageTargetIds: string[]
+    let prefetched: Map<string, StoredNotification>
+    if (target.ids) {
+        candidates = pageIds(target.ids, target.cursor, target.limit, serial)
+        pageTargetIds = candidates.slice(0, target.limit)
+        const rows =
+            pageTargetIds.length > 0
+                ? await ctx.adapter.findMany<StoredNotification>({
+                      model: 'notification',
+                      where: [...where, { field: 'id', operator: 'in' as const, value: pageTargetIds }],
+                  })
+                : []
+        prefetched = new Map(rows.map((row) => [row.id, row]))
+    } else {
+        const rows = await ctx.adapter.findMany<StoredNotification>({
+            model: 'notification',
+            where: [
+                ...where,
+                ...(target.cursor ? [{ field: 'id', operator: 'gt' as const, value: target.cursor }] : []),
+            ],
+            sortBy: { field: 'id', direction: 'asc' },
+            limit: target.limit + 1,
+        })
+        candidates = rows.map((row) => row.id)
+        pageTargetIds = candidates.slice(0, target.limit)
+        prefetched = new Map(rows.slice(0, target.limit).map((row) => [row.id, row]))
+    }
     const results: NotificationMutation<F, K>[] = []
-    for (const id of candidates.slice(0, target.limit)) {
+    for (const id of pageTargetIds) {
         try {
-            const ownedWhere: Where[] = [...where, { field: 'id', value: id }]
-            const row = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where: ownedWhere })
+            const row = prefetched.get(id)
             if (!row) {
                 results.push({ id, status: 'not_found' })
                 continue

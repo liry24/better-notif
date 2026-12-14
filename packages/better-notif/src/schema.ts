@@ -34,6 +34,11 @@ export const schema = {
 
 export type BaseInput = z.input<typeof contentSchema>
 export type BaseContent = z.output<typeof contentSchema>
-export type NotificationListQuery<F extends NotificationFields = {}> = z.input<typeof listQuerySchema> & {
+export interface NotificationListQuery<F extends NotificationFields = {}> {
+    limit?: number | undefined
+    cursor?: string | undefined
+    type?: string | undefined
+    read?: 'all' | 'read' | 'unread' | undefined
+    archived?: 'all' | 'archived' | 'unarchived' | undefined
     fields?: NotificationFieldFilters<F> | undefined
 }

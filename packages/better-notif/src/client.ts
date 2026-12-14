@@ -12,10 +12,15 @@ import type { notification } from './index'
 import type { NotificationListQuery } from './schema'
 
 export type { NotificationListQuery } from './schema'
+export { notificationDateHeader } from './transport'
 export type { NotificationInput, NotificationFields, NotificationFieldFilters, NotificationTypes } from './fields'
-export { isCurrentNotification } from './types'
+export { isCurrentNotification, matchNotification } from './types'
 export type {
     CurrentNotification,
+    InferCurrentNotification,
+    InferLegacyNotification,
+    InferNotification,
+    InferNotificationInput,
     LegacyNotification,
     NotificationHookResult,
     NotificationHookStatus,
@@ -38,15 +43,23 @@ type ServerPlugin<A extends AuthConstraint> = Extract<
 >
 type FieldsOf<A extends AuthConstraint> =
     ServerPlugin<A> extends {
-        options: { fields?: infer F extends NotificationFields }
+        options: { fields?: infer F }
     }
-        ? F
+        ? [NonNullable<F>] extends [never]
+            ? {}
+            : NonNullable<F> extends NotificationFields
+              ? NonNullable<F>
+              : {}
         : {}
 type KindsOf<A extends AuthConstraint> =
     ServerPlugin<A> extends {
-        options: { types?: infer K extends NotificationTypes }
+        options: { types?: infer K }
     }
-        ? K
+        ? [NonNullable<K>] extends [never]
+            ? {}
+            : NonNullable<K> extends NotificationTypes
+              ? NonNullable<K>
+              : {}
         : {}
 
 type ClientFetch = Parameters<NonNullable<BetterAuthClientPlugin['getAtoms']>>[0]

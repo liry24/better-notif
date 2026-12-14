@@ -48,7 +48,7 @@ function isUniqueConstraintError(error: unknown, depth = 0): boolean {
     return isUniqueConstraintError(Reflect.get(error, 'cause'), depth + 1)
 }
 
-async function related<T extends { id: string }>(
+async function relatedIn<T extends { id: string; userId: string }>(
     adapter: NotificationContext['adapter'],
     model: string,
     where: Where[],
@@ -56,11 +56,11 @@ async function related<T extends { id: string }>(
 ): Promise<T[]> {
     const rows: T[] = []
     let cursor: string | undefined
-    for (let pages = 0; pages < 100; pages++) {
+    for (let pages = 0; pages < 200; pages++) {
         const page = await adapter.findMany<T>({
             model,
             select,
-            limit: 100,
+            limit: 500,
             sortBy: { field: 'id', direction: 'asc' },
             where: [
                 ...where,
@@ -69,10 +69,20 @@ async function related<T extends { id: string }>(
         })
         rows.push(...page)
         const next = page.at(-1)?.id
-        if (page.length < 100 || !next || next === cursor) return rows
+        if (page.length < 500 || !next || next === cursor) return rows
         cursor = next
     }
     return rows
+}
+
+function groupByUser<T extends { userId: string }>(rows: T[]): Map<string, T[]> {
+    const map = new Map<string, T[]>()
+    for (const row of rows) {
+        const list = map.get(row.userId)
+        if (list) list.push(row)
+        else map.set(row.userId, [row])
+    }
+    return map
 }
 
 const accountFields = [
@@ -93,38 +103,6 @@ function pick<T extends object, K extends keyof T>(source: T, keys: readonly K[]
     return Object.fromEntries(keys.map((key) => [key, source[key]])) as Pick<T, K>
 }
 
-async function recipientData(
-    ctx: NotificationContext,
-    recipientId: string,
-    includeRelated: boolean,
-): Promise<RecipientData> {
-    const user = await ctx.adapter.findOne<RecipientData['user']>({
-        model: 'user',
-        where: [{ field: 'id', value: recipientId }],
-    })
-    if (!user)
-        throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_USER_NOT_FOUND', message: 'Recipient does not exist' })
-    if (!includeRelated) return { user, accounts: [], sessions: [] }
-    const where: Where[] = [{ field: 'userId', value: recipientId }]
-    const [accounts, sessions] = await Promise.all([
-        related<RecipientAccount>(ctx.adapter, 'account', where, [...accountFields]),
-        ctx.options.secondaryStorage
-            ? ctx.internalAdapter.listSessions(recipientId, { onlyActiveSessions: true })
-            : related<RecipientSession>(
-                  ctx.adapter,
-                  'session',
-                  [...where, { field: 'expiresAt', operator: 'gt', value: new Date() }],
-                  [...sessionFields],
-              ),
-    ])
-    // Adapter output transforms can reintroduce unselected fields; project before calling app code.
-    return {
-        user,
-        accounts: accounts.map((row) => pick(row, accountFields)),
-        sessions: sessions.map((row) => pick(row, sessionFields)),
-    }
-}
-
 export interface SendInput<TContext> {
     recipients: string[] | 'all'
     notification: Record<string, unknown>
@@ -143,23 +121,174 @@ export async function send<TContext, F extends NotificationFields, K extends Not
     actor: NotificationActor = serverActor(),
 ): Promise<SendNotificationResult<F, K>> {
     const serial = ctx.options.advanced?.database?.generateId === 'serial'
-    const ids =
-        input.recipients === 'all'
-            ? (
-                  await ctx.adapter.findMany<{ id: string }>({
-                      model: 'user',
-                      select: ['id'],
-                      limit: input.limit + 1,
-                      sortBy: { field: 'id', direction: 'asc' },
-                      where: input.cursor === undefined ? [] : [{ field: 'id', operator: 'gt', value: input.cursor }],
-                  })
-              ).map((user) => user.id)
-            : pageIds(input.recipients, input.cursor, input.limit, serial)
+    const prefetchedUsers = new Map<string, RecipientData['user']>()
+    let ids: string[]
+    if (input.recipients === 'all') {
+        const users = await ctx.adapter.findMany<RecipientData['user']>({
+            model: 'user',
+            limit: input.limit + 1,
+            sortBy: { field: 'id', direction: 'asc' },
+            where: input.cursor === undefined ? [] : [{ field: 'id', operator: 'gt', value: input.cursor }],
+        })
+        for (const user of users.slice(0, input.limit)) prefetchedUsers.set(user.id, user)
+        ids = users.map((user) => user.id)
+    } else {
+        ids = pageIds(input.recipients, input.cursor, input.limit, serial)
+    }
+    const targetIds = ids.slice(0, input.limit)
+    if (targetIds.length === 0) return { results: [], hasMore: false, nextCursor: null }
+
+    const existingByUserId = new Map<string, StoredNotification>()
+    if (targetIds.length === 1) {
+        const single = await ctx.adapter.findOne<StoredNotification>({
+            model: 'notification',
+            where: [
+                { field: 'userId', value: targetIds[0]! },
+                { field: 'idempotencyKey', value: input.idempotencyKey },
+            ],
+        })
+        if (single) existingByUserId.set(single.userId, single)
+    } else {
+        const existingRows = await ctx.adapter.findMany<StoredNotification>({
+            model: 'notification',
+            where: [
+                { field: 'idempotencyKey', value: input.idempotencyKey },
+                { field: 'userId', operator: 'in', value: targetIds },
+            ],
+        })
+        for (const row of existingRows) existingByUserId.set(row.userId, row)
+    }
+
+    const hasAccessCreate = Boolean(options.access?.create)
+    const hasPreWriteCallbacks = Boolean(
+        hasAccessCreate || options.loadContext || input.filter || options.hooks?.create?.before,
+    )
+    const hasAfterHook = Boolean(options.hooks?.create?.after)
+
+    if (input.recipients !== 'all') {
+        const needUserIds = hasAccessCreate ? targetIds : targetIds.filter((userId) => !existingByUserId.has(userId))
+        if (needUserIds.length === 1) {
+            const singleUser = await ctx.adapter.findOne<RecipientData['user']>({
+                model: 'user',
+                where: [{ field: 'id', value: needUserIds[0]! }],
+            })
+            if (singleUser) prefetchedUsers.set(singleUser.id, singleUser)
+        } else if (needUserIds.length > 1) {
+            const users = await ctx.adapter.findMany<RecipientData['user']>({
+                model: 'user',
+                where: [{ field: 'id', operator: 'in', value: needUserIds }],
+            })
+            for (const user of users) prefetchedUsers.set(user.id, user)
+        }
+    }
+
+    let accountsByUserId = new Map<string, RecipientAccount[]>()
+    let sessionsByUserId = new Map<string, RecipientSession[]>()
+    let preWriteRelatedError: unknown
+    let hasPreWriteRelatedError = false
+
+    const loadRelatedBatch = async (userIds: string[]) => {
+        if (userIds.length === 0) {
+            return {
+                accounts: new Map<string, RecipientAccount[]>(),
+                sessions: new Map<string, RecipientSession[]>(),
+            }
+        }
+        const [accountRows, sessionRows] = await Promise.all([
+            options.recipient?.accounts === false
+                ? Promise.resolve([])
+                : relatedIn<RecipientAccount>(
+                      ctx.adapter,
+                      'account',
+                      [{ field: 'userId', operator: 'in', value: userIds }],
+                      [...accountFields],
+                  ),
+            options.recipient?.sessions === false || ctx.options.secondaryStorage
+                ? Promise.resolve([])
+                : relatedIn<RecipientSession>(
+                      ctx.adapter,
+                      'session',
+                      [
+                          { field: 'userId', operator: 'in', value: userIds },
+                          { field: 'expiresAt', operator: 'gt', value: new Date() },
+                      ],
+                      [...sessionFields],
+                  ),
+        ])
+        return {
+            accounts: groupByUser(accountRows.map((row) => pick(row, accountFields))),
+            sessions: groupByUser(sessionRows.map((row) => pick(row, sessionFields))),
+        }
+    }
+
+    if (hasPreWriteCallbacks) {
+        const needRelatedIds = (
+            hasAccessCreate ? targetIds : targetIds.filter((userId) => !existingByUserId.has(userId))
+        ).filter((userId) => prefetchedUsers.has(userId))
+        if (
+            needRelatedIds.length > 0 &&
+            (options.recipient?.accounts !== false ||
+                (options.recipient?.sessions !== false && !ctx.options.secondaryStorage))
+        ) {
+            try {
+                const loaded = await loadRelatedBatch(needRelatedIds)
+                accountsByUserId = loaded.accounts
+                sessionsByUserId = loaded.sessions
+            } catch (error) {
+                preWriteRelatedError = error
+                hasPreWriteRelatedError = true
+            }
+        }
+    }
+
+    const loadRecipientContext = async (userId: string): Promise<RecipientContext<TContext>> => {
+        const user = prefetchedUsers.get(userId)
+        if (!user)
+            throw new APIError('NOT_FOUND', {
+                code: 'NOTIFICATION_USER_NOT_FOUND',
+                message: 'Recipient does not exist',
+            })
+        if (hasPreWriteRelatedError) throw preWriteRelatedError
+        const accounts =
+            options.recipient?.accounts === false ? [] : (accountsByUserId.get(userId) ?? []).map((row) => ({ ...row }))
+        const sessions =
+            options.recipient?.sessions === false
+                ? []
+                : ctx.options.secondaryStorage
+                  ? (await ctx.internalAdapter.listSessions(userId, { onlyActiveSessions: true })).map((row) =>
+                        pick(row, sessionFields),
+                    )
+                  : (sessionsByUserId.get(userId) ?? []).map((row) => ({ ...row }))
+        const data: RecipientData = { user: { ...user }, accounts, sessions }
+        return { ...data, context: await options.loadContext?.(data) }
+    }
+
+    const deferAfterHooks = !hasPreWriteCallbacks && hasAfterHook
+    const deferredAfter: { index: number; userId: string; notification: Notification<F, K> }[] = []
     const results: RecipientResult<F, K>[] = []
     // Scan at most 100 candidates per call; use application jobs and ID batches for large audiences.
-    for (const userId of ids.slice(0, input.limit)) {
+    for (const [index, userId] of targetIds.entries()) {
         try {
-            results.push(await sendOne(ctx, options, model, input, userId, actor))
+            const outcome = await sendOne(
+                ctx,
+                options,
+                model,
+                input,
+                userId,
+                actor,
+                existingByUserId.get(userId) ?? null,
+                prefetchedUsers.get(userId) ?? null,
+                loadRecipientContext,
+                deferAfterHooks,
+            )
+            results.push(outcome.result)
+            if (outcome.deferred) {
+                deferredAfter.push({
+                    index,
+                    userId,
+                    notification: outcome.deferred,
+                })
+            }
         } catch (error) {
             const known = error instanceof APIError && error.body?.code?.startsWith('NOTIFICATION_')
             if (!known) ctx.logger.error('Notification recipient processing failed', { userId })
@@ -173,6 +302,83 @@ export async function send<TContext, F extends NotificationFields, K extends Not
             })
         }
     }
+
+    if (deferredAfter.length > 0 && options.hooks?.create?.after) {
+        const createdIds = deferredAfter.map((item) => item.userId)
+        let afterContextError: unknown
+        let hasAfterContextError = false
+        if (
+            options.recipient?.accounts !== false ||
+            (options.recipient?.sessions !== false && !ctx.options.secondaryStorage)
+        ) {
+            try {
+                const loaded = await loadRelatedBatch(createdIds)
+                accountsByUserId = loaded.accounts
+                sessionsByUserId = loaded.sessions
+            } catch (error) {
+                afterContextError = error
+                hasAfterContextError = true
+            }
+        }
+        for (const item of deferredAfter) {
+            if (hasAfterContextError) {
+                ctx.logger.error('Notification after hook context failed')
+                await reportHookError(ctx, options.onHookError, {
+                    operation: 'create',
+                    id: item.notification.id,
+                    userId: item.userId,
+                    hook: 'create.after',
+                    error: afterContextError,
+                })
+                results[item.index] = {
+                    userId: item.userId,
+                    status: 'created',
+                    notification: item.notification,
+                    hooks: { status: 'failed', failed: ['create.after'] },
+                }
+                continue
+            }
+            let hooks: NotificationHookResult
+            try {
+                const recipient = await loadRecipientContext(item.userId)
+                hooks = await after(
+                    ctx,
+                    options.hooks.create.after,
+                    {
+                        operation: 'create',
+                        session: actor.session,
+                        headers: actor.headers,
+                        userId: item.userId,
+                        record: item.notification,
+                        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- prepare validated this type and changes removes private/foreign fields.
+                        changes: model.changes(input.notification) as NotificationChanges<F, K>,
+                        recipient,
+                        idempotencyKey: input.idempotencyKey,
+                        previous: null,
+                    },
+                    'create.after',
+                    options.onHookError,
+                )
+            } catch (error) {
+                ctx.logger.error('Notification after hook context failed')
+                await reportHookError(ctx, options.onHookError, {
+                    operation: 'create',
+                    id: item.notification.id,
+                    userId: item.userId,
+                    hook: 'create.after',
+                    error,
+                })
+                hooks = { status: 'failed', failed: ['create.after'] }
+            }
+            results[item.index] = {
+                userId: item.userId,
+                status: 'created',
+                notification: item.notification,
+                hooks,
+            }
+        }
+    }
+
     const hasMore = ids.length > input.limit
     return { results, hasMore, nextCursor: hasMore ? ids[input.limit - 1]! : null }
 }
@@ -184,18 +390,17 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
     input: SendInput<TContext>,
     userId: string,
     actor: NotificationActor,
-): Promise<RecipientResult<F, K>> {
+    existing: StoredNotification | null,
+    prefetchedUser: RecipientData['user'] | null,
+    loadRecipientContext: (userId: string) => Promise<RecipientContext<TContext>>,
+    deferAfterHook: boolean,
+): Promise<{ result: RecipientResult<F, K>; deferred?: Notification<F, K> }> {
     const where: Where[] = [
         { field: 'userId', value: userId },
         { field: 'idempotencyKey', value: input.idempotencyKey },
     ]
-    const existing = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
     let pendingRecipient: Promise<RecipientContext<TContext>> | undefined
-    const getRecipient = () =>
-        (pendingRecipient ??= (async () => {
-            const data = await recipientData(ctx, userId, true)
-            return { ...data, context: await options.loadContext?.(data) }
-        })())
+    const getRecipient = () => (pendingRecipient ??= loadRecipientContext(userId))
     const event = async (
         row: StoredNotification | null,
         presented?: Notification<F, K>,
@@ -211,9 +416,10 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
         idempotencyKey: input.idempotencyKey,
     })
     if (options.access?.create) await authorize(options.access.create, await event(existing))
-    if (existing) return duplicate(existing, input.contentHash, model)
+    if (existing) return { result: await duplicate(existing, input.contentHash, model) }
     // Check the recipient even when no application callback needs related data.
-    if (!pendingRecipient) await recipientData(ctx, userId, false)
+    if (!prefetchedUser)
+        throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_USER_NOT_FOUND', message: 'Recipient does not exist' })
     if (options.loadContext) await getRecipient()
     if (input.filter) {
         const matches = await input.filter(await getRecipient())
@@ -222,7 +428,7 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
                 code: 'NOTIFICATION_INVALID_FILTER_RESULT',
                 message: 'The filter must return a boolean',
             })
-        if (!matches) return { userId, status: 'skipped' }
+        if (!matches) return { result: { userId, status: 'skipped' } }
     }
     if (options.hooks?.create?.before)
         await before(options.hooks.create.before, { ...(await event(null)), previous: null })
@@ -245,12 +451,23 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
             const winner = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
             if (winner) {
                 if (options.access?.create) await authorize(options.access.create, await event(winner))
-                return duplicate(winner, input.contentHash, model)
+                return { result: await duplicate(winner, input.contentHash, model) }
             }
         }
         throw error
     }
     const notification = await model.present(created)
+    if (deferAfterHook) {
+        return {
+            result: {
+                userId,
+                status: 'created',
+                notification,
+                hooks: { status: 'skipped', failed: [] },
+            },
+            deferred: notification,
+        }
+    }
     let hooks: NotificationHookResult = { status: 'skipped', failed: [] }
     if (options.hooks?.create?.after) {
         try {
@@ -277,7 +494,7 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
             hooks = { status: 'failed', failed: ['create.after'] }
         }
     }
-    return { userId, status: 'created', notification, hooks }
+    return { result: { userId, status: 'created', notification, hooks } }
 }
 async function duplicate<F extends NotificationFields, K extends NotificationTypes>(
     existing: StoredNotification,
