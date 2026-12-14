@@ -68,8 +68,8 @@ it('restores dates when baseURL is omitted on same-origin relative URLs and dedu
     const $fetch = createFetch({
         plugins: [notificationFetchPlugin],
         customFetchImpl: async (input) => {
-            const rawUrl = input instanceof Request ? input.url : String(input)
-            if (rawUrl.startsWith('https://other.example.com')) {
+            const parsed = new URL(input instanceof Request ? input.url : String(input), 'http://localhost')
+            if (parsed.origin === 'https://other.example.com') {
                 return Response.json({ notifications: [{ createdAt: iso }] })
             }
             return Response.json(payload, {
