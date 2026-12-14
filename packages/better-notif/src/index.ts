@@ -45,8 +45,11 @@ export type {
 } from './fields'
 import type { NotificationOptions, RecipientFilter } from './types'
 
-export type { NotificationAction, NotificationListQuery } from './schema'
+export type { NotificationListQuery } from './schema'
+export { isCurrentNotification } from './types'
 export type {
+    CurrentNotification,
+    LegacyNotification,
     NotificationHookResult,
     NotificationHookStatus,
     Notification,

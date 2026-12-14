@@ -6,9 +6,18 @@ import { createAuthClient as vueClient } from 'better-auth/vue'
 import * as v from 'valibot'
 import * as z from 'zod'
 
-import { notificationClient } from '../packages/better-notif/src/client'
-import { notification } from '../packages/better-notif/src/index'
+import {
+    isCurrentNotification as clientIsCurrentNotification,
+    notificationClient,
+} from '../packages/better-notif/src/client'
 import type {
+    CurrentNotification as ClientCurrentNotification,
+    LegacyNotification as ClientLegacyNotification,
+} from '../packages/better-notif/src/client'
+import { isCurrentNotification, notification } from '../packages/better-notif/src/index'
+import type {
+    CurrentNotification,
+    LegacyNotification,
     NotificationFields,
     NotificationHookResult,
     NotificationInput,
@@ -161,17 +170,17 @@ export async function schemaTypeContracts() {
     assertType<Concrete<typeof typedClient.notification.setRead>>(true)
     assertType<Equal<Extract<Input, { type: 'invoice' }>['amount'], string>>(true)
     assertType<Equal<Extract<Input, { type: 'post' }>['slug'], string>>(true)
-    const invoice: Input = { type: 'invoice', title: 'Invoice', amount: '12', source: 'app' }
+    const invoice: Input = { type: 'invoice', amount: '12', source: 'app' }
     // @ts-expect-error Kind-specific required slug is missing.
-    const missing: Input = { type: 'post', title: 'Post', source: 'app' }
+    const missing: Input = { type: 'post', source: 'app' }
     // @ts-expect-error Field validators determine input types.
-    const wrongInput: Input = { type: 'invoice', title: 'Invoice', amount: 12, source: 'app' }
+    const wrongInput: Input = { type: 'invoice', amount: 12, source: 'app' }
     // @ts-expect-error Configured kinds are closed on writes.
-    const unknown: Input = { type: 'unknown', title: 'Unknown', source: 'app' }
+    const unknown: Input = { type: 'unknown', source: 'app' }
     // @ts-expect-error Input false is respected.
     const hidden: Input = { ...invoice, hidden: 'injected' }
     // @ts-expect-error Globally required source is required on every kind.
-    const commonMissing: Input = { type: 'invoice', title: 'Invoice', amount: '12' }
+    const commonMissing: Input = { type: 'invoice', amount: '12' }
     keep(missing, wrongInput, unknown, hidden, commonMissing)
     const sent = await typedAuth.api.sendNotification({
         body: {
@@ -200,7 +209,7 @@ export async function schemaTypeContracts() {
             recipients: ['one'],
             idempotencyKey: 'bad',
             // @ts-expect-error Generic configuration wrappers preserve closed notification kinds.
-            notification: { type: 'unknown', title: 'Bad', source: 'app' },
+            notification: { type: 'unknown', source: 'app' },
         },
     })
     await typedAuth.api.sendNotification({
@@ -208,19 +217,26 @@ export async function schemaTypeContracts() {
             recipients: ['one'],
             idempotencyKey: 'key',
             // @ts-expect-error Factory endpoint inference preserves per-kind required fields.
-            notification: { type: 'post', title: 'Invalid', source: 'app' },
+            notification: { type: 'post', source: 'app' },
         },
     })
     const list = await typedAuth.api.listUserNotifications({ query: { userIds: ['one'] } })
     const serverItem = list.notifications[0]
     assertType<Concrete<typeof list>>(true)
     assertType<Concrete<typeof serverItem>>(true)
-    if (serverItem?.schemaStatus === 'current' && serverItem.type === 'invoice') serverItem.amount.toFixed()
-    if (serverItem?.schemaStatus === 'legacy') {
+    if (serverItem && isCurrentNotification(serverItem)) {
+        assertType<Equal<typeof serverItem, CurrentNotification<typeof fields, typeof types>>>(true)
+        if (serverItem.type === 'invoice') serverItem.amount.toFixed()
+    }
+    if (serverItem && !isCurrentNotification(serverItem)) {
+        assertType<Equal<typeof serverItem, LegacyNotification<typeof fields, typeof types>>>(true)
         assertType<Equal<typeof serverItem.amount, unknown>>(true)
         // @ts-expect-error Historical fields cannot be assumed to match the current schema.
         serverItem.amount.toFixed()
     }
+    const currentServerItems = list.notifications.filter(isCurrentNotification)
+    assertType<Equal<typeof currentServerItems, CurrentNotification<typeof fields, typeof types>[]>>(true)
+    keep(currentServerItems)
     const response = await typedClient.notification.list({ query: {} })
     assertType<Concrete<typeof response>>(true)
     assertType<Concrete<typeof response.data>>(true)
@@ -246,12 +262,18 @@ export async function schemaTypeContracts() {
     // @ts-expect-error Cursor pagination replaces the former offset contract.
     typedClient.notification.createQuery({ offset: 20 })
     const clientItem = response.data?.notifications[0]
-    if (clientItem?.schemaStatus === 'current' && clientItem.type === 'post') {
-        assertType<Equal<typeof clientItem.slug, string>>(true)
-        // @ts-expect-error An invoice field is absent from post results.
-        keep(clientItem.amount)
-        assertType<Equal<typeof clientItem.summary, number | null>>(true)
-        clientItem.slug.toUpperCase()
+    if (clientItem && clientIsCurrentNotification(clientItem)) {
+        assertType<Equal<typeof clientItem, ClientCurrentNotification<typeof fields, typeof types>>>(true)
+        if (clientItem.type === 'post') {
+            assertType<Equal<typeof clientItem.slug, string>>(true)
+            // @ts-expect-error An invoice field is absent from post results.
+            keep(clientItem.amount)
+            assertType<Equal<typeof clientItem.summary, number | null>>(true)
+            clientItem.slug.toUpperCase()
+        }
+    }
+    if (clientItem && !clientIsCurrentNotification(clientItem)) {
+        assertType<Equal<typeof clientItem, ClientLegacyNotification<typeof fields, typeof types>>>(true)
     }
     const changed = await typedClient.notification.setRead({ id: 'one', read: false })
     assertType<Concrete<typeof changed>>(true)
@@ -298,7 +320,7 @@ export function typeContracts() {
         body: {
             recipients: ['one-user'],
             idempotencyKey: 'event',
-            notification: { type: 'test', title: 'Test' },
+            notification: { type: 'test' },
             filter: ({ user, accounts, sessions, context }) =>
                 user.emailVerified &&
                 accounts.length >= 0 &&
@@ -307,7 +329,7 @@ export function typeContracts() {
         },
     })
     // @ts-expect-error Missing required idempotency key.
-    void auth.api.sendNotification({ body: { recipients: 'all', notification: { type: 'test', title: 'Test' } } })
+    void auth.api.sendNotification({ body: { recipients: 'all', notification: { type: 'test' } } })
     // @ts-expect-error Server-only delivery must not be inferred on the browser client.
     void client.sendNotification({ body: {} })
     void client.notification.list({ query: { read: 'unread', archived: 'unarchived', limit: 20 } })
@@ -320,8 +342,14 @@ export function typeContracts() {
     void client.notification.list({ query: { archived: 'deleted' } })
     const reactState = react.useNotifications()
     const vueState = vue.useNotifications()
-    reactState.data?.notifications[0]?.actions[0]?.href?.toUpperCase()
-    vueState.value.data?.notifications[0]?.title.toUpperCase()
+    const reactFirst = reactState.data?.notifications[0]
+    reactFirst?.type.toUpperCase()
+    reactFirst?.createdAt.toISOString()
+    // @ts-expect-error Headless notifications do not include built-in title.
+    keep(reactFirst?.title)
+    // @ts-expect-error Headless notifications do not include built-in actions.
+    keep(reactFirst?.actions)
+    vueState.value.data?.notifications[0]?.type.toUpperCase()
     return { reactState, vueState }
 }
 
@@ -354,4 +382,10 @@ export function callbackTypeContracts() {
     notification({ hooks: { setRead: { before: async () => false } } })
     // @ts-expect-error Native storage types remain explicit.
     notification({ types: { post: { fields: { postId: { validate: z.string() } } } } })
+    // @ts-expect-error Undeclared title is not a built-in scope field.
+    notification({ access: { list: () => ({ where: [{ field: 'title', value: 'x' }] }) } })
+    notification({
+        fields: { title: { type: 'string' } },
+        access: { list: () => ({ where: [{ field: 'title', value: 'x' }] }) },
+    })
 }

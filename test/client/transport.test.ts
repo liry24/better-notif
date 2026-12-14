@@ -20,7 +20,7 @@ afterEach(() => {
 it('scopes relative-base requests and rejects bad metadata before success callbacks', async () => {
     const iso = '2026-01-01T00:00:00.000Z'
     const data = {
-        notifications: [{ id: 'one', title: iso, createdAt: new Date(iso) }],
+        notifications: [{ id: 'one', type: iso, createdAt: new Date(iso) }],
         total: 1,
         hasMore: false,
         nextCursor: null,
@@ -43,7 +43,7 @@ it('scopes relative-base requests and rejects bad metadata before success callba
     })
     expect((await client.getSession()).data?.session.createdAt).toBeInstanceOf(Date)
     const result = await client.notification.list({ query: {} })
-    expect(result.data?.notifications[0]?.title).toBe(iso)
+    expect(result.data?.notifications[0]?.type).toBe(iso)
     expect(result.data?.notifications[0]?.createdAt).toBeInstanceOf(Date)
     onSuccess.mockClear()
     metadata = undefined
@@ -58,7 +58,7 @@ it('scopes relative-base requests and rejects bad metadata before success callba
 it('restores dates when baseURL is omitted on same-origin relative URLs and deduplicates expose headers', async () => {
     const iso = '2026-01-01T00:00:00.000Z'
     const payload = {
-        notifications: [{ id: 'one', title: 'Test', createdAt: new Date(iso) }],
+        notifications: [{ id: 'one', type: 'Test', createdAt: new Date(iso) }],
         total: 1,
         hasMore: false,
         nextCursor: null,
@@ -187,7 +187,6 @@ it('preserves declared string/date contracts through native storage and ordinary
     const user = await app.user()
     const notification = {
         type: 'example',
-        title: iso,
         label: precise,
         metadata,
         timestamps: [iso, precise, offset],
@@ -195,7 +194,6 @@ it('preserves declared string/date contracts through native storage and ordinary
         displayDate: new Date(iso),
         computedDate: iso,
         summary: { value: iso },
-        actions: [{ id: iso, label: precise, href: '/example' }],
     }
     const sent = await app.auth.api.sendNotification({
         body: { recipients: [user.id], idempotencyKey: 'transport', notification },
@@ -205,9 +203,8 @@ it('preserves declared string/date contracts through native storage and ordinary
         notification: { schemaStatus: 'current', metadata, timestamps: [iso, precise, offset], summary: iso },
     })
     expect(transformed).toHaveBeenCalledTimes(1)
-    const stored = app.database.prepare('SELECT metadata, actions FROM notification').get()
+    const stored = app.database.prepare('SELECT metadata FROM notification').get()
     expect(JSON.parse(String(stored?.metadata))).toEqual(metadata)
-    expect(JSON.parse(String(stored?.actions))).toEqual(notification.actions)
     const direct = await app.auth.api.listNotifications({ headers: user.headers, query: {} })
     expect(direct.notifications[0]).toMatchObject({
         schemaStatus: 'current',
@@ -323,7 +320,7 @@ it('transports full 100-record lists and mutation results within the header boun
                 body: {
                     recipients: [user.id],
                     idempotencyKey: `page-${index}`,
-                    notification: { type: 'page', title: 'Page' },
+                    notification: { type: 'page' },
                 },
             }),
         ),
@@ -378,7 +375,7 @@ it('keeps legacy invalid date fields readable with their ordinary JSON null valu
         body: {
             recipients: [user.id],
             idempotencyKey: 'legacy-date',
-            notification: { type: 'legacy', title: 'Legacy', dueAt: new Date() },
+            notification: { type: 'legacy', dueAt: new Date() },
         },
     })
     const client = createAuthClient({
@@ -410,7 +407,7 @@ it('reports completed mutation identities when application date fields exceed th
         body: {
             recipients: [okUser.id],
             idempotencyKey: 'within-8k',
-            notification: { type: 'ok', title: 'OK', [okField]: new Date() } as any,
+            notification: { type: 'ok', [okField]: new Date() } as any,
         },
     })
     expect((await okApp.request('/notification/list', okUser.headers)).status).toBe(200)
@@ -423,7 +420,7 @@ it('reports completed mutation identities when application date fields exceed th
         body: {
             recipients: [user.id],
             idempotencyKey: 'large-date-field',
-            notification: { type: 'large', title: 'Large', [field]: new Date() } as any,
+            notification: { type: 'large', [field]: new Date() } as any,
         },
     })
     const item = created.results[0]!

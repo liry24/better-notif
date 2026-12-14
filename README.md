@@ -25,6 +25,10 @@ import * as z from 'zod'
 export const auth = betterAuth({
   plugins: [
     notification({
+      fields: {
+        title: { type: 'string', validate: z.string().min(1) },
+        body: { type: 'string', required: false },
+      },
       types: {
         'post.published': {
           fields: {
@@ -45,11 +49,13 @@ npx auth@latest generate
 npx auth@latest migrate # Built-in SQLite adapter
 ```
 
-Put shared fields in root `fields`, or omit `types` to accept arbitrary type strings. Use `schema.modelName` and `schema.fields` to map the table name or built-in column names (for example `{ userId: { fieldName: 'user_id' } }`).
+Built-in columns are headless (`id`, `userId`, `idempotencyKey`, `type`, `contentHash`, `createdAt`, `readAt`, `archivedAt`). Define your own payload fields such as `title`, `body`, or `actions` in root `fields` (shared across all types) or per type in `types`, or omit `types` to accept arbitrary type strings. Use `schema.modelName` and `schema.fields` to map the table name or built-in column names (for example `{ userId: { fieldName: 'user_id' } }`).
+
+For `type: 'json'` fields, plain-object properties with `undefined` values are omitted on normalization so `{ a: 1, b: undefined }` stores and hashes identically to `{ a: 1 }`; `undefined` array elements, non-finite numbers, cycles, `Date`, `BigInt`, and `Symbol` values are rejected.
 
 ### 2. Send from your server
 
-`sendNotification` is server-only (no HTTP route or browser method). Built-in fields include `type`, `title`, optional `body`, and optional `actions`.
+`sendNotification` is server-only (no HTTP route or browser method). Only `type` is required by the base schema; all other payload fields come from your configured `fields` and `types`.
 
 ```ts
 const result = await auth.api.sendNotification({
@@ -61,7 +67,6 @@ const result = await auth.api.sendNotification({
       title: 'Your post is ready',
       body: 'Click below to view it.',
       postId: '123',
-      actions: [{ id: 'view', label: 'View post', href: '/posts/123' }],
     },
   },
 })
@@ -90,10 +95,12 @@ export const authClient = createAuthClient({
 Use reactive hooks (`useNotifications()`, `useUnreadNotificationCount()`) or call the session-scoped client methods directly:
 
 ```ts
+import { isCurrentNotification } from 'better-notif/client'
+
 const { data } = await authClient.notification.list({ query: { limit: 20 } })
 const item = data?.notifications[0]
-if (item?.schemaStatus === 'current' && item.type === 'post.published') {
-  console.log(item.postId)
+if (item && isCurrentNotification(item) && item.type === 'post.published') {
+  console.log(item.title, item.postId)
 }
 
 await authClient.notification.setRead({ id: 'notification-id', read: true })
@@ -102,6 +109,7 @@ await authClient.notification.delete({ id: 'notification-id' })
 // Bulk variants (up to 100 IDs): setReadMany, setArchivedMany, deleteMany
 ```
 
+- Use `isCurrentNotification(item)` (exported from both `better-notif` and `better-notif/client`, alongside `CurrentNotification` and `LegacyNotification`) to narrow `Notification` items to `schemaStatus === 'current'`.
 - Every browser route requires a session and scopes queries to the current user.
 - Reactive hooks (`useNotifications()`, `useUnreadNotificationCount()`, `createQuery()`) wait for the Better Auth session and skip notification requests while unauthenticated or signed out, settling to `{ data: null, error: null, isPending: false }`.
 - Pass `defaultQuery` to `notificationClient({ defaultQuery })` to customize the default `useNotifications()` / `useUnreadNotificationCount()` query.

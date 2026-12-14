@@ -194,7 +194,6 @@ it('bounds bulk processing, preserves cursor progress through deletions, and ret
             model: 'notification',
             data: {
                 ...content,
-                body: null,
                 userId: user.id,
                 idempotencyKey: `seed-${n}`,
                 createdAt: new Date('2026-01-01'),

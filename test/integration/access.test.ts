@@ -10,9 +10,9 @@ afterEach(() => {
 it('separates Boolean create access from lifecycle hooks and rechecks duplicates', async () => {
     let allowed = true
     const access = vi.fn<() => boolean>(() => allowed)
-    const before = vi.fn<(event: { changes: { title: string } }) => void>(
-        ({ changes }: { changes: { title: string } }) => {
-            changes.title = 'callback mutation'
+    const before = vi.fn<(event: { changes: { type: string } }) => void>(
+        ({ changes }: { changes: { type: string } }) => {
+            changes.type = 'callback mutation'
         },
     )
     const after = vi.fn<(event: unknown) => void>()
@@ -22,11 +22,11 @@ it('separates Boolean create access from lifecycle hooks and rechecks duplicates
     const body = {
         recipients: [user.id],
         idempotencyKey: 'creation',
-        notification: { type: 'event', title: 'Original' },
+        notification: { type: 'event' },
     }
     expect((await app.auth.api.sendNotification({ body })).results[0]).toMatchObject({
         status: 'created',
-        notification: { title: 'Original' },
+        notification: { type: 'event' },
         hooks: { status: 'completed', failed: [] },
     })
     expect((await app.auth.api.sendNotification({ body })).results[0]?.status).toBe('duplicate')
@@ -48,7 +48,7 @@ it('fails closed for missing/invalid policy results and does not interpret lifec
     const body = {
         recipients: [user.id],
         idempotencyKey: 'invalid-policy',
-        notification: { type: 'event', title: 'Event' },
+        notification: { type: 'event' },
     }
     expect((await app.auth.api.sendNotification({ body })).results[0]).toMatchObject({
         status: 'failed',
@@ -82,7 +82,7 @@ it('uses owner-scoped Boolean access for direct/bulk writes, no-ops, and trusted
         body: {
             recipients: [owner.id, foreign.id],
             idempotencyKey: 'state',
-            notification: { type: 'event', title: 'Event' },
+            notification: { type: 'event' },
         },
     })
     const own = sent.results.find((row) => row.userId === owner.id)!,
@@ -158,7 +158,7 @@ it('applies declarative list access before pagination and counting without escap
             body: {
                 recipients: [owner.id, foreign.id],
                 idempotencyKey: `list-${index}`,
-                notification: { type: 'event', title: 'Event', category: index < 3 ? 'visible' : 'hidden' },
+                notification: { type: 'event', category: index < 3 ? 'visible' : 'hidden' },
             },
         })
     const first = await app.auth.api.listNotifications({ headers: owner.headers, query: { limit: 2 } })
@@ -209,7 +209,7 @@ it('blocks failed before hooks and keeps successful writes when after hooks fail
     })
     cleanups.push(app.close)
     const user = await app.user()
-    const body = { recipients: [user.id], idempotencyKey: 'hooks', notification: { type: 'event', title: 'Event' } }
+    const body = { recipients: [user.id], idempotencyKey: 'hooks', notification: { type: 'event' } }
     const sent = (await app.auth.api.sendNotification({ body })).results[0]!
     expect(sent).toMatchObject({ status: 'created', hooks: { status: 'failed', failed: ['create.after'] } })
     if (sent.status !== 'created') throw new Error('Fixture send failed')
@@ -256,7 +256,7 @@ it('rechecks create access when a concurrent insert wins the idempotency constra
         throw new Error('Simulated unique winner')
     })
     const sent = await app.auth.api.sendNotification({
-        body: { recipients: [user.id], idempotencyKey: 'race', notification: { type: 'event', title: 'Event' } },
+        body: { recipients: [user.id], idempotencyKey: 'race', notification: { type: 'event' } },
     })
     expect(sent.results[0]).toMatchObject({ status: 'failed', error: { code: 'NOTIFICATION_ACCESS_DENIED' } })
     expect(access).toHaveBeenCalledTimes(2)
@@ -276,14 +276,14 @@ it('reports list/count after failures separately from successful reads and block
     cleanups.push(app.close)
     const user = await app.user()
     await app.auth.api.sendNotification({
-        body: { recipients: [user.id], idempotencyKey: 'read-hooks', notification: { type: 'event', title: 'Saved' } },
+        body: { recipients: [user.id], idempotencyKey: 'read-hooks', notification: { type: 'event' } },
     })
     const list = await app.request('/notification/list', user.headers)
     expect(list.status).toBe(200)
     expect(await list.json()).toMatchObject({
         total: 1,
         hooks: { status: 'failed', failed: ['list.after'] },
-        notifications: [{ title: 'Saved' }],
+        notifications: [{ type: 'event' }],
     })
     const count = await app.request('/notification/unread-count', user.headers)
     expect(count.status).toBe(200)
@@ -393,7 +393,7 @@ it('rethrows APIError from access policies and before hooks, fails closed on non
 
     const created = (
         await app.auth.api.sendNotification({
-            body: { recipients: [user.id], idempotencyKey: 'hook-1', notification: { type: 'event', title: 'One' } },
+            body: { recipients: [user.id], idempotencyKey: 'hook-1', notification: { type: 'event' } },
         })
     ).results[0]!
     expect(created).toMatchObject({ status: 'created', hooks: { status: 'failed', failed: ['create.after'] } })
@@ -425,7 +425,7 @@ it('rethrows APIError from access policies and before hooks, fails closed on non
     mode = 'bool_after'
     const boolAfter = (
         await app.auth.api.sendNotification({
-            body: { recipients: [user.id], idempotencyKey: 'hook-2', notification: { type: 'event', title: 'Two' } },
+            body: { recipients: [user.id], idempotencyKey: 'hook-2', notification: { type: 'event' } },
         })
     ).results[0]!
     expect(boolAfter).toMatchObject({ status: 'created', hooks: { status: 'failed', failed: ['create.after'] } })
@@ -439,7 +439,7 @@ it('rethrows APIError from access policies and before hooks, fails closed on non
                 body: {
                     recipients: [user.id],
                     idempotencyKey: 'hook-3',
-                    notification: { type: 'event', title: 'Three' },
+                    notification: { type: 'event' },
                 },
             })
         ).results[0],
@@ -458,7 +458,7 @@ it('rethrows APIError from access policies and before hooks, fails closed on non
                 body: {
                     recipients: [user.id],
                     idempotencyKey: 'hook-4',
-                    notification: { type: 'event', title: 'Four' },
+                    notification: { type: 'event' },
                 },
             })
         ).results[0],
@@ -476,7 +476,7 @@ it('rethrows APIError from access policies and before hooks, fails closed on non
                 body: {
                     recipients: [user.id],
                     idempotencyKey: 'hook-5',
-                    notification: { type: 'event', title: 'Five' },
+                    notification: { type: 'event' },
                 },
             })
         ).results[0],

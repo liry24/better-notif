@@ -53,6 +53,9 @@ describe('notification plugin against real SQLite', () => {
         const listed = await list.json()
         expect(listed.notifications[0]).not.toHaveProperty('idempotencyKey')
         expect(listed.notifications[0]).not.toHaveProperty('recipient')
+        expect(listed.notifications[0]).not.toHaveProperty('title')
+        expect(listed.notifications[0]).not.toHaveProperty('body')
+        expect(listed.notifications[0]).not.toHaveProperty('actions')
 
         await app.auth.api.setNotificationArchived({
             headers: user.headers,
@@ -199,7 +202,7 @@ describe('notification plugin against real SQLite', () => {
         })
         expect(again.results[0]?.status).toBe('duplicate')
         const conflict = await restarted.auth.api.sendNotification({
-            body: { ...body, notification: { ...content, title: 'Different' } },
+            body: { ...body, notification: { ...content, data: { a: 2 } } },
         })
         expect(conflict.results[0]).toMatchObject({
             status: 'failed',

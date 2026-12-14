@@ -23,17 +23,28 @@ interface NotificationRecord {
     readAt: Date | null
     archivedAt: Date | null
 }
-export type Notification<F extends NotificationFields = {}, K extends NotificationTypes = {}> = NotificationRecord &
-    (
-        | (NotificationContent<F, K> & { schemaStatus: 'current' })
-        | (BaseContent & { schemaStatus: 'legacy' } & {
-              [
-                  N in keyof NotificationFieldsOf<F, K> as NotificationFieldsOf<F, K>[N]['returned'] extends false
-                      ? never
-                      : N
-              ]?: unknown
-          })
-    )
+export type CurrentNotification<
+    F extends NotificationFields = {},
+    K extends NotificationTypes = {},
+> = NotificationRecord & NotificationContent<F, K> & { schemaStatus: 'current' }
+export type LegacyNotification<
+    F extends NotificationFields = {},
+    K extends NotificationTypes = {},
+> = NotificationRecord &
+    BaseContent & { schemaStatus: 'legacy' } & {
+        [
+            N in keyof NotificationFieldsOf<F, K> as NotificationFieldsOf<F, K>[N]['returned'] extends false ? never : N
+        ]?: unknown
+    }
+export type Notification<F extends NotificationFields = {}, K extends NotificationTypes = {}> =
+    | CurrentNotification<F, K>
+    | LegacyNotification<F, K>
+
+export function isCurrentNotification<T extends { schemaStatus: 'current' | 'legacy' }>(
+    notification: T,
+): notification is Extract<T, { schemaStatus: 'current' }> {
+    return notification.schemaStatus === 'current'
+}
 export type RecipientAccount = Pick<
     Account,
     | 'id'
@@ -105,7 +116,7 @@ type Awaitable<T> = T | Promise<T>
 type Policy<E> = (event: E) => Awaitable<boolean>
 export interface NotificationScope<F extends NotificationFields = {}> {
     where: readonly {
-        field: (keyof F & string) | 'id' | 'userId' | 'type' | 'title' | 'createdAt' | 'readAt' | 'archivedAt'
+        field: (keyof F & string) | 'id' | 'userId' | 'type' | 'createdAt' | 'readAt' | 'archivedAt'
         operator?: 'eq' | 'ne' | 'lt' | 'lte' | 'gt' | 'gte' | 'in'
         value: string | number | boolean | Date | null | string[] | number[]
     }[]

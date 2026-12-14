@@ -111,6 +111,4 @@ export async function setup<
 
 export const content = {
     type: 'post.published',
-    title: 'A post is ready',
-    actions: [{ id: 'view', label: 'View post', href: '/posts/123' }],
 }

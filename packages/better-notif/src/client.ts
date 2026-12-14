@@ -11,9 +11,12 @@ import type { NotificationFields, NotificationTypes, NotificationFieldsOf } from
 import type { notification } from './index'
 import type { NotificationListQuery } from './schema'
 
-export type { NotificationAction, NotificationListQuery } from './schema'
+export type { NotificationListQuery } from './schema'
 export type { NotificationInput, NotificationFields, NotificationFieldFilters, NotificationTypes } from './fields'
+export { isCurrentNotification } from './types'
 export type {
+    CurrentNotification,
+    LegacyNotification,
     NotificationHookResult,
     NotificationHookStatus,
     Notification,

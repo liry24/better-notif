@@ -182,7 +182,7 @@ it('does not let a response from the previous user repopulate shared state', asy
         body: {
             recipients: [user.id],
             idempotencyKey: 'first',
-            notification: { ...content, title: 'First user' },
+            notification: { type: 'first' },
         },
     })
     expect(firstSent.results[0]?.status).toBe('created')
@@ -190,25 +190,25 @@ it('does not let a response from the previous user repopulate shared state', asy
         body: {
             recipients: [second.id],
             idempotencyKey: 'second',
-            notification: { ...content, title: 'Second user' },
+            notification: { type: 'second' },
         },
     })
     expect(secondSent.results[0]?.status).toBe('created')
     cleanups.push(list.subscribe(() => {}))
     // Server-side arrivals need an explicit refresh if the client already fetched its first page.
     await client.notification.refetch()
-    await vi.waitFor(() => expect(list.get()).toMatchObject({ data: { notifications: [{ title: 'First user' }] } }))
+    await vi.waitFor(() => expect(list.get()).toMatchObject({ data: { notifications: [{ type: 'first' }] } }))
     const pending = hold()
     const oldRequest = client.notification.refetch()
     await pending.started
     switchTo(second.headers)
     expect(list.get().data).toBeNull()
-    await vi.waitFor(() => expect(list.get().data?.notifications[0]?.title).toBe('Second user'))
+    await vi.waitFor(() => expect(list.get().data?.notifications[0]?.type).toBe('second'))
     pending.release()
     await oldRequest
-    expect(list.get().data?.notifications[0]?.title).toBe('Second user')
+    expect(list.get().data?.notifications[0]?.type).toBe('second')
     await client.updateUser({ name: 'Second user updated' })
-    await vi.waitFor(() => expect(list.get().data?.notifications[0]?.title).toBe('Second user'))
+    await vi.waitFor(() => expect(list.get().data?.notifications[0]?.type).toBe('second'))
 })
 
 it('integrates with Vue reactive scopes and React SSR without fetching during SSR', async () => {
@@ -241,16 +241,16 @@ it('integrates with Vue reactive scopes and React SSR without fetching during SS
 it('keeps query-keyed views independent across pages, mutations, session changes and disposal', async () => {
     const { app, user, client, requests, hold, switchTo } = await clientFixture()
     const replacement = await app.user()
-    for (const [owner, type, title, key] of [
-        [user.id, 'alpha', 'Alpha one', 'a1'],
-        [user.id, 'alpha', 'Alpha two', 'a2'],
-        [user.id, 'alpha', 'Alpha three', 'a3'],
-        [user.id, 'beta', 'Beta', 'b'],
-        [replacement.id, 'alpha', 'Next alpha', 'next-a'],
-        [replacement.id, 'beta', 'Next beta', 'next-b'],
+    for (const [owner, type, key] of [
+        [user.id, 'alpha', 'a1'],
+        [user.id, 'alpha', 'a2'],
+        [user.id, 'alpha', 'a3'],
+        [user.id, 'beta', 'b'],
+        [replacement.id, 'alpha', 'next-a'],
+        [replacement.id, 'beta', 'next-b'],
     ] as const)
         await app.auth.api.sendNotification({
-            body: { recipients: [owner], idempotencyKey: key, notification: { type, title } },
+            body: { recipients: [owner], idempotencyKey: key, notification: { type } },
         })
     const alpha = client.notification.createQuery({ type: 'alpha', limit: 1 })
     const beta = client.notification.createQuery({ type: 'beta', read: 'unread' })
@@ -266,13 +266,13 @@ it('keeps query-keyed views independent across pages, mutations, session changes
     )
     await Promise.all([alpha.refetch(), beta.refetch()])
     await vi.waitFor(() => expect(alpha.notifications.get().data?.total).toBe(3))
-    expect(beta.notifications.get().data?.notifications[0]?.title).toBe('Beta')
+    expect(beta.notifications.get().data?.notifications[0]?.userId).toBe(user.id)
     expect(alpha.unreadCount.get().data?.count).toBe(3)
     const firstId = alpha.notifications.get().data!.notifications[0]!.id
     await alpha.nextPage()
     const secondId = alpha.notifications.get().data!.notifications[0]!.id
     expect(secondId).not.toBe(firstId)
-    expect(beta.notifications.get().data?.notifications[0]?.title).toBe('Beta')
+    expect(beta.notifications.get().data?.notifications[0]?.userId).toBe(user.id)
     const betaId = beta.notifications.get().data!.notifications[0]!.id
     await client.notification.setRead({ id: betaId, read: true })
     await vi.waitFor(() => expect(beta.notifications.get().data?.notifications).toEqual([]))
@@ -289,11 +289,11 @@ it('keeps query-keyed views independent across pages, mutations, session changes
     switchTo(replacement.headers)
     expect(alpha.notifications.get().data).toBeNull()
     expect(beta.notifications.get().data).toBeNull()
-    await vi.waitFor(() => expect(alpha.notifications.get().data?.notifications[0]?.title).toBe('Next alpha'))
-    await vi.waitFor(() => expect(beta.notifications.get().data?.notifications[0]?.title).toBe('Next beta'))
+    await vi.waitFor(() => expect(alpha.notifications.get().data?.notifications[0]?.userId).toBe(replacement.id))
+    await vi.waitFor(() => expect(beta.notifications.get().data?.notifications[0]?.userId).toBe(replacement.id))
     pending.release()
     await oldResponse
-    expect(alpha.notifications.get().data?.notifications[0]?.title).toBe('Next alpha')
+    expect(alpha.notifications.get().data?.notifications[0]?.userId).toBe(replacement.id)
     alpha.dispose()
     const requestsBefore = requests.filter((request) => request.type === 'alpha').length
     await client.notification.setRead({ id: beta.notifications.get().data!.notifications[0]!.id, read: true })
@@ -379,17 +379,17 @@ it('waits for pending session resolution before fetching on authenticated mount 
     })
     const first = (
         await app.auth.api.sendNotification({
-            body: { recipients: [user.id], idempotencyKey: 'dq-1', notification: { ...content, title: 'Unread 1' } },
+            body: { recipients: [user.id], idempotencyKey: 'dq-1', notification: content },
         })
     ).results[0]!
     const second = (
         await app.auth.api.sendNotification({
-            body: { recipients: [user.id], idempotencyKey: 'dq-2', notification: { ...content, title: 'Unread 2' } },
+            body: { recipients: [user.id], idempotencyKey: 'dq-2', notification: content },
         })
     ).results[0]!
     const third = (
         await app.auth.api.sendNotification({
-            body: { recipients: [user.id], idempotencyKey: 'dq-3', notification: { ...content, title: 'Read 3' } },
+            body: { recipients: [user.id], idempotencyKey: 'dq-3', notification: content },
         })
     ).results[0]!
     if (first.status !== 'created' || second.status !== 'created' || third.status !== 'created')
@@ -412,7 +412,7 @@ it('waits for pending session resolution before fetching on authenticated mount 
 
     await client.notification.refetch({ read: 'read' })
     expect(list.get().data?.total).toBe(1)
-    expect(list.get().data?.notifications[0]?.title).toBe('Read 3')
+    expect(list.get().data?.notifications[0]?.id).toBe(third.notification.id)
 
     await client.signOut()
     await vi.waitFor(() => expect(list.get()).toMatchObject({ data: null, error: null, isPending: false }))
