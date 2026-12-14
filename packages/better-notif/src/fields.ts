@@ -25,6 +25,7 @@ export type NotificationFieldFilters<F extends NotificationFields = {}> = keyof 
 export type NotificationTypes = Record<string, { fields?: NotificationFields }>
 export interface NotificationSchema {
     modelName?: string
+    fields?: Partial<Record<keyof typeof baseSchema.notification.fields, Pick<DBFieldAttribute, 'fieldName'>>>
 }
 
 type TypeFields<K extends NotificationTypes, T extends keyof K> = K[T] extends {
@@ -277,6 +278,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
         }
     }
     const logicalFields = (type: string) => ({ ...shared, ...registry?.[type]?.fields })
+    const baseFields: Record<string, DBFieldAttribute> = { ...baseSchema.notification.fields }
     const reserved = new Set([
         'id',
         'schemaStatus',
@@ -285,7 +287,35 @@ export function createNotificationModel<F extends NotificationFields, K extends 
         'constructor',
         ...Object.keys(baseSchema.notification.fields),
     ])
-    const columns = new Set([...reserved].map((key) => key.toLowerCase()))
+    const columns = new Set(['id', 'schemastatus', '__proto__', 'prototype', 'constructor'])
+    const fieldOverrides = config?.fields
+    if (fieldOverrides !== undefined) {
+        if (!fieldOverrides || typeof fieldOverrides !== 'object' || Array.isArray(fieldOverrides))
+            throw new Error('Invalid notification schema fields')
+        for (const [name, override] of Object.entries(fieldOverrides)) {
+            if (!Object.hasOwn(baseSchema.notification.fields, name))
+                throw new Error(`Invalid notification schema field: ${name}`)
+            if (override === undefined) continue
+            if (!override || typeof override !== 'object' || Array.isArray(override))
+                throw new Error(`Invalid notification schema field: ${name}`)
+            if (Object.keys(override).some((key) => key !== 'fieldName'))
+                throw new Error(`Invalid notification schema field option: ${name}`)
+            if (override.fieldName !== undefined) {
+                if (typeof override.fieldName !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(override.fieldName))
+                    throw new Error(`Invalid notification column: ${override.fieldName}`)
+                baseFields[name] = { ...baseFields[name]!, fieldName: override.fieldName }
+            }
+        }
+    }
+    for (const [name, attribute] of Object.entries(baseFields)) {
+        const column = attribute.fieldName ?? name
+        if (!/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(column) || columns.has(column.toLowerCase()))
+            throw new Error(`Conflicting notification column: ${column}`)
+        columns.add(column.toLowerCase())
+    }
+    for (const key of Object.keys(baseSchema.notification.fields)) {
+        columns.add(key.toLowerCase())
+    }
     for (const [name, attribute] of Object.entries(fields)) {
         if (reserved.has(name) || !/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(name))
             throw new Error(`Invalid notification field name: ${name}`)
@@ -331,7 +361,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
             ...baseSchema.notification,
             ...(modelName ? { modelName } : {}),
             fields: Object.fromEntries(
-                Object.entries({ ...baseSchema.notification.fields, ...fields }).map(
+                Object.entries({ ...baseFields, ...fields }).map(
                     ([name, field]: [string, DBFieldAttribute]): [string, DBFieldAttribute] => {
                         if (!['json', 'string[]', 'number[]'].includes(String(field.type))) return [name, field]
                         const output = field.transform?.output
@@ -507,7 +537,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
         if (!Array.isArray(terms) || terms.length > 20) return denyScope()
         const scopeFields: Record<string, DBFieldAttribute> = {
             id: { type: 'string' },
-            ...baseSchema.notification.fields,
+            ...baseFields,
             ...fields,
         }
         return terms.map((term: unknown) => {

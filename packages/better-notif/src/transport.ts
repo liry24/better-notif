@@ -1,5 +1,5 @@
 export const notificationDateHeader = 'x-better-notif-date-paths'
-export const notificationDateLimit = 6144
+export const notificationDateLimit = 8192
 
 const routes = new Set([
     '/notification/list',
@@ -69,7 +69,7 @@ export function encodeNotificationDates(value: unknown): string {
                 .map((character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`)
                 .join(''),
     )
-    if (metadata.length > notificationDateLimit) throw new RangeError('Notification date metadata exceeds 6 KiB')
+    if (metadata.length > notificationDateLimit) throw new RangeError('Notification date metadata exceeds 8 KiB')
     return metadata
 }
 

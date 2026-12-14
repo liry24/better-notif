@@ -40,7 +40,7 @@ it.each(['read', 'archived'] as const)(
                 {
                     id,
                     status: 'updated',
-                    hook: 'completed',
+                    hooks: { status: 'completed', failed: [] },
                     notification: expect.objectContaining(state),
                 },
             ])
@@ -91,7 +91,7 @@ it('rechecks management filters at the write and skips after hooks when the reco
         {
             id: row.notification.id,
             status: 'unchanged',
-            hook: 'skipped',
+            hooks: { status: 'skipped', failed: [] },
             notification: expect.objectContaining({ readAt: null, archivedAt: expect.any(Date) }),
         },
     ])

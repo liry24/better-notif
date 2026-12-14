@@ -514,7 +514,7 @@ it('presents a newly created record once and keeps private type-local defaults o
                 },
             })
         ).results[0],
-    ).toMatchObject({ status: 'created', notification: { label: 3 }, hook: 'completed' })
+    ).toMatchObject({ status: 'created', notification: { label: 3 }, hooks: { status: 'completed', failed: [] } })
     expect(validateOutput).toHaveBeenCalledTimes(1)
     expect(app.database.prepare('SELECT privateCode FROM notification WHERE type = ?').get('secret')).toMatchObject({
         privateCode: 'internal',
@@ -575,10 +575,137 @@ it('distinguishes validated changes from the native result after adapter input t
                 },
             })
         ).results[0],
-    ).toMatchObject({ status: 'created', notification: { amount: 7, schemaStatus: 'current' }, hook: 'completed' })
+    ).toMatchObject({
+        status: 'created',
+        notification: { amount: 7, schemaStatus: 'current' },
+        hooks: { status: 'completed', failed: [] },
+    })
     const list = await app.auth.api.listNotifications({ headers: user.headers, query: {} })
     const item = list.notifications[0]!
     if (item.schemaStatus !== 'current') throw new Error('Expected a current notification')
     const value: number = item.amount
     expect(value).toBe(7)
+})
+
+it('maps built-in columns via schema.fields across storage, filters, list access, and state writes', async () => {
+    const app = await setup({
+        fields: {
+            category: { type: 'string', fieldName: 'category_name' },
+        },
+        schema: {
+            modelName: 'app_notifications',
+            fields: {
+                userId: { fieldName: 'user_id' },
+                idempotencyKey: { fieldName: 'idempotency_key' },
+                contentHash: { fieldName: 'content_hash' },
+                actions: { fieldName: 'actions_json' },
+                createdAt: { fieldName: 'created_at' },
+                readAt: { fieldName: 'read_at' },
+                archivedAt: { fieldName: 'archived_at' },
+            },
+        },
+        list: { filters: ['category'] },
+        access: {
+            list: () => ({
+                where: [{ field: 'category', value: 'visible' }],
+            }),
+        },
+    })
+    cleanups.push(app.close)
+    const columns = (app.database.prepare('PRAGMA table_info(app_notifications)').all() as { name: string }[]).map(
+        (column) => column.name,
+    )
+    expect(columns).toEqual(
+        expect.arrayContaining([
+            'user_id',
+            'idempotency_key',
+            'content_hash',
+            'actions_json',
+            'created_at',
+            'read_at',
+            'archived_at',
+            'category_name',
+        ]),
+    )
+    expect(columns).not.toContain('userId')
+    expect(columns).not.toContain('readAt')
+    const owner = await app.user()
+    const sent = await app.auth.api.sendNotification({
+        body: {
+            recipients: [owner.id],
+            idempotencyKey: 'mapped-1',
+            notification: {
+                type: 'event',
+                title: 'Mapped',
+                category: 'visible',
+                actions: [{ id: 'open', label: 'Open', href: '/items/1' }],
+            },
+        },
+    })
+    expect(sent.results[0]).toMatchObject({ status: 'created', notification: { category: 'visible' } })
+    const dup = await app.auth.api.sendNotification({
+        body: {
+            recipients: [owner.id],
+            idempotencyKey: 'mapped-1',
+            notification: {
+                type: 'event',
+                title: 'Mapped',
+                category: 'visible',
+                actions: [{ id: 'open', label: 'Open', href: '/items/1' }],
+            },
+        },
+    })
+    expect(dup.results[0]?.status).toBe('duplicate')
+    await app.auth.api.sendNotification({
+        body: {
+            recipients: [owner.id],
+            idempotencyKey: 'mapped-2',
+            notification: { type: 'event', title: 'Hidden', category: 'hidden' },
+        },
+    })
+    const listed = await app.auth.api.listNotifications({
+        headers: owner.headers,
+        query: { fields: { category: 'visible' } },
+    })
+    expect(listed.total).toBe(1)
+    expect(listed.notifications[0]?.actions).toEqual([{ id: 'open', label: 'Open', href: '/items/1' }])
+    expect((await app.auth.api.getUnreadNotificationCount({ headers: owner.headers, query: {} })).count).toBe(1)
+    const id = listed.notifications[0]!.id
+    await app.auth.api.setNotificationRead({ headers: owner.headers, body: { id, read: true } })
+    await app.auth.api.setNotificationArchived({ headers: owner.headers, body: { id, archived: true } })
+    const row = app.database
+        .prepare('SELECT user_id, read_at, archived_at, category_name FROM app_notifications WHERE id = ?')
+        .get(id) as { user_id: string; read_at: string | null; archived_at: string | null; category_name: string }
+    expect(row.user_id).toBe(owner.id)
+    expect(row.read_at).not.toBeNull()
+    expect(row.archived_at).not.toBeNull()
+    expect(row.category_name).toBe('visible')
+    expect((await app.auth.api.deleteNotification({ headers: owner.headers, body: { id } })).deleted).toBe(true)
+})
+
+it('rejects invalid or colliding schema.fields overrides at configuration time', () => {
+    expect(() => notification({ schema: { fields: { unknown: { fieldName: 'x' } } } as any })).toThrow(
+        'Invalid notification schema field',
+    )
+    expect(() =>
+        notification({ schema: { fields: { userId: { fieldName: 'user_id', type: 'number' } } } as any }),
+    ).toThrow('Invalid notification schema field option')
+    expect(() => notification({ schema: { fields: { userId: { fieldName: 'bad-column' } } } })).toThrow(
+        'Invalid notification column',
+    )
+    expect(() => notification({ schema: { fields: { readAt: { fieldName: 'createdAt' } } } })).toThrow(
+        'Conflicting notification column',
+    )
+    expect(() =>
+        notification({ schema: { fields: { readAt: { fieldName: 'ts' }, archivedAt: { fieldName: 'ts' } } } }),
+    ).toThrow('Conflicting notification column')
+    expect(() => notification({ schema: { fields: { readAt: { fieldName: 'id' } } } })).toThrow(
+        'Conflicting notification column',
+    )
+    expect(() =>
+        notification({
+            fields: { custom: { type: 'string', fieldName: 'user_id' } },
+            schema: { fields: { userId: { fieldName: 'user_id' } } },
+        }),
+    ).toThrow('Conflicting notification column')
 })

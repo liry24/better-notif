@@ -1,7 +1,14 @@
 import type { Where } from '@better-auth/core/db/adapter'
 import { APIError } from 'better-auth/api'
 
-import type { NotificationActor, NotificationContext, HookStatus, NotificationListContext } from './types'
+import type {
+    NotificationActor,
+    NotificationContext,
+    NotificationHookResult,
+    NotificationListContext,
+    NotificationOperation,
+    NotificationOptions,
+} from './types'
 
 export function serverActor(headers?: Headers): NotificationActor {
     return { session: null, headers: new Headers(headers) }
@@ -23,6 +30,28 @@ export function isolated<T extends { headers: Headers }>(event: T): T {
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Copy the same callback fields while rebuilding Headers.
     return { ...copied, headers: new Headers(event.headers) } as T
 }
+export async function reportHookError(
+    ctx: NotificationContext,
+    onHookError: NotificationOptions['onHookError'],
+    event: {
+        operation: NotificationOperation
+        id: string | null
+        userId: string
+        hook: string
+        error: unknown
+    },
+) {
+    if (!onHookError) return
+    try {
+        await onHookError(event)
+    } catch (handlerError) {
+        ctx.logger.error('Notification hook error callback failed', {
+            operation: event.operation,
+            hook: event.hook,
+            error: handlerError instanceof Error ? handlerError.message : 'Unknown error',
+        })
+    }
+}
 export async function authorize<E extends { headers: Headers }>(
     policy: ((event: E) => boolean | Promise<boolean>) | undefined,
     event: E,
@@ -32,7 +61,8 @@ export async function authorize<E extends { headers: Headers }>(
     let allowed: unknown
     try {
         allowed = await policy(isolated(event))
-    } catch {
+    } catch (error) {
+        if (error instanceof APIError) throw error
         allowed = false
     }
     if (allowed !== true)
@@ -49,29 +79,42 @@ export async function before<E extends { headers: Headers }>(
     try {
         const result: unknown = await hook(isolated(event))
         if (typeof result === 'boolean') throw new Error('Unexpected hook result')
-    } catch {
+    } catch (error) {
+        if (error instanceof APIError) throw error
         throw new APIError('INTERNAL_SERVER_ERROR', {
             code: 'NOTIFICATION_HOOK_FAILED',
             message: 'Notification before hook failed',
         })
     }
 }
-export async function after<E extends { headers: Headers; operation?: string }>(
+export async function after<
+    E extends { headers: Headers; operation: NotificationOperation; userId: string; record?: { id: string } | null },
+>(
     ctx: NotificationContext,
     hook: ((event: E) => void | Promise<void>) | undefined,
     event: E,
-): Promise<HookStatus> {
-    if (!hook) return 'skipped'
+    hookName: string,
+    onHookError?: NotificationOptions['onHookError'],
+): Promise<NotificationHookResult> {
+    if (!hook) return { status: 'skipped', failed: [] }
     try {
         const result: unknown = await hook(isolated(event))
         if (typeof result === 'boolean') throw new Error('Unexpected hook result')
-        return 'completed'
+        return { status: 'completed', failed: [] }
     } catch (error) {
         ctx.logger.error('Notification after hook failed; the completed operation is not retried', {
             operation: event.operation,
+            hook: hookName,
             error: error instanceof Error ? error.message : 'Unknown error',
         })
-        return 'failed'
+        await reportHookError(ctx, onHookError, {
+            operation: event.operation,
+            id: event.record?.id ?? null,
+            userId: event.userId,
+            hook: hookName,
+            error,
+        })
+        return { status: 'failed', failed: [hookName] }
     }
 }
 export async function listScope(
@@ -83,7 +126,8 @@ export async function listScope(
     let allowed: unknown
     try {
         allowed = await policy(isolated(event))
-    } catch {
+    } catch (error) {
+        if (error instanceof APIError) throw error
         allowed = false
     }
     if (allowed === false)

@@ -107,6 +107,7 @@ const strings = [iso, precise, '2026-01-01T09:00:00+09:00']
 const body = { recipients: [signup.user.id], idempotencyKey: 'invoice', notification: { type: 'invoice', title: iso, amount: '42', label: precise, metadata: { values: strings }, timestamps: strings, dueAt: new Date(iso), displayDate: new Date(iso), computedDate: iso, actions: [{ id: iso, label: precise, href: '/example' }] } }
 const first = (await auth.api.sendNotification({ body })).results[0]
 assert.equal(first.status, 'created')
+assert.deepEqual(first.hooks, { status: 'completed', failed: [] })
 assert.equal(first.notification.amount, 42)
 assert.equal((await auth.api.sendNotification({ body })).results[0].status, 'duplicate')
 assert.equal(createdHooks, 1)

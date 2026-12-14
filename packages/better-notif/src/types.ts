@@ -56,7 +56,11 @@ export type RecipientContext<TContext = undefined> = RecipientData & { context: 
 export type RecipientFilter<TContext = undefined> = (
     recipient: RecipientContext<TContext>,
 ) => boolean | Promise<boolean>
-export type HookStatus = 'completed' | 'failed' | 'skipped'
+export type NotificationHookStatus = 'completed' | 'failed' | 'skipped'
+export interface NotificationHookResult {
+    status: NotificationHookStatus
+    failed: string[]
+}
 
 export type NotificationOperation = 'create' | 'list' | 'setRead' | 'setArchived' | 'delete'
 export interface NotificationSession {
@@ -149,9 +153,21 @@ export interface NotificationOptions<
     loadContext?: (recipient: RecipientData) => TContext | Promise<TContext>
     access?: NotificationAccess<TContext, NoInfer<F>, NoInfer<K>>
     hooks?: NotificationHooks<TContext, NoInfer<F>, NoInfer<K>>
+    onHookError?: (event: {
+        operation: NotificationOperation
+        id: string | null
+        userId: string
+        hook: string
+        error: unknown
+    }) => void | Promise<void>
 }
 export type RecipientResult<F extends NotificationFields = {}, K extends NotificationTypes = {}> =
-    | { userId: string; status: 'created' | 'duplicate'; notification: Notification<F, K>; hook: HookStatus }
+    | {
+          userId: string
+          status: 'created' | 'duplicate'
+          notification: Notification<F, K>
+          hooks: NotificationHookResult
+      }
     | { userId: string; status: 'skipped' }
     | { userId: string; status: 'failed'; error: { code: string; message: string } }
 export interface SendNotificationResult<F extends NotificationFields = {}, K extends NotificationTypes = {}> {
@@ -161,10 +177,10 @@ export interface SendNotificationResult<F extends NotificationFields = {}, K ext
 }
 export interface NotificationCount {
     count: number
-    hook: HookStatus
+    hooks: NotificationHookResult
 }
 export interface NotificationList<F extends NotificationFields = {}, K extends NotificationTypes = {}> {
-    hook: HookStatus
+    hooks: NotificationHookResult
     notifications: Notification<F, K>[]
     total: number
     nextCursor: string | null

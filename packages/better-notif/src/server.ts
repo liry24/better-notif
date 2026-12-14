@@ -4,7 +4,7 @@ import { APIError } from 'better-auth/api'
 
 import type { NotificationChanges } from './fields'
 import type { NotificationFields, NotificationTypes, NotificationModel } from './fields'
-import { authorize, before, after, serverActor } from './lifecycle'
+import { authorize, before, after, reportHookError, serverActor } from './lifecycle'
 import { pageIds } from './query'
 import type {
     NotificationActor,
@@ -13,9 +13,9 @@ import type {
     NotificationLifecycle,
 } from './types'
 import type {
-    HookStatus,
     Notification,
     NotificationContext,
+    NotificationHookResult,
     NotificationOptions,
     RecipientAccount,
     RecipientContext,
@@ -251,20 +251,33 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
         throw error
     }
     const notification = await model.present(created)
-    let hook: HookStatus = 'skipped'
+    let hooks: NotificationHookResult = { status: 'skipped', failed: [] }
     if (options.hooks?.create?.after) {
         try {
-            hook = await after(ctx, options.hooks.create.after, {
-                ...(await event(created, notification)),
-                record: notification,
-                previous: null,
-            })
-        } catch {
+            hooks = await after(
+                ctx,
+                options.hooks.create.after,
+                {
+                    ...(await event(created, notification)),
+                    record: notification,
+                    previous: null,
+                },
+                'create.after',
+                options.onHookError,
+            )
+        } catch (error) {
             ctx.logger.error('Notification after hook context failed')
-            hook = 'failed'
+            await reportHookError(ctx, options.onHookError, {
+                operation: 'create',
+                id: notification.id,
+                userId,
+                hook: 'create.after',
+                error,
+            })
+            hooks = { status: 'failed', failed: ['create.after'] }
         }
     }
-    return { userId, status: 'created', notification, hook }
+    return { userId, status: 'created', notification, hooks }
 }
 async function duplicate<F extends NotificationFields, K extends NotificationTypes>(
     existing: StoredNotification,
@@ -281,7 +294,7 @@ async function duplicate<F extends NotificationFields, K extends NotificationTyp
         userId: existing.userId,
         status: 'duplicate',
         notification: await model.present(existing),
-        hook: 'skipped',
+        hooks: { status: 'skipped', failed: [] },
     }
 }
 export async function setState<TContext, F extends NotificationFields, K extends NotificationTypes>(
@@ -311,13 +324,15 @@ export async function setState<TContext, F extends NotificationFields, K extends
         throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found' })
     const record = await model.present(previous)
     const timestamp = value ? new Date() : null
-    let hook: HookStatus = 'skipped'
+    let hooks: NotificationHookResult = { status: 'skipped', failed: [] }
     let updated: Notification<F, K> | undefined
     const apply = async <O extends 'setRead' | 'setArchived'>(
         operation: O,
         changes: NotificationMutationContext<F, K, O>['changes'],
         policy: ((event: NotificationMutationContext<F, K, O>) => boolean | Promise<boolean>) | undefined,
-        hooks: NotificationLifecycle<NotificationMutationContext<F, K, O> & { previous: typeof record }> | undefined,
+        lifecycle:
+            | NotificationLifecycle<NotificationMutationContext<F, K, O> & { previous: typeof record }>
+            | undefined,
     ) => {
         const event = {
             operation,
@@ -330,7 +345,7 @@ export async function setState<TContext, F extends NotificationFields, K extends
         }
         await authorize(policy, event, actor.managed)
         if ((previous[field] !== null) === value) return 0
-        await before(hooks?.before, event)
+        await before(lifecycle?.before, event)
         const changed = await ctx.adapter.updateMany({
             model: 'notification',
             where: [...where, ...conditions, { field, operator: value ? 'eq' : 'ne', value: null }],
@@ -338,7 +353,13 @@ export async function setState<TContext, F extends NotificationFields, K extends
         })
         if (changed) {
             updated = await model.present({ ...previous, [field]: timestamp })
-            hook = await after(ctx, hooks?.after, { ...event, record: updated })
+            hooks = await after(
+                ctx,
+                lifecycle?.after,
+                { ...event, record: updated },
+                `${operation}.after`,
+                options.onHookError,
+            )
         }
         return changed
     }
@@ -351,11 +372,11 @@ export async function setState<TContext, F extends NotificationFields, K extends
                   options.access?.setArchived,
                   options.hooks?.setArchived,
               )
-    if (changed > 0 && updated) return { notification: updated, changed: true, hook }
-    if ((previous[field] !== null) === value) return { notification: record, changed: false, hook }
+    if (changed > 0 && updated) return { notification: updated, changed: true, hooks }
+    if ((previous[field] !== null) === value) return { notification: record, changed: false, hooks }
     const row = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
     if (!row) throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found' })
-    return { notification: await model.present(row), changed: false, hook }
+    return { notification: await model.present(row), changed: false, hooks }
 }
 export async function deleteRecord<TContext, F extends NotificationFields, K extends NotificationTypes>(
     ctx: NotificationContext,
@@ -369,7 +390,7 @@ export async function deleteRecord<TContext, F extends NotificationFields, K ext
 ) {
     const where: Where[] = [{ field: 'id', value: id }, { field: 'userId', value: userId }, ...conditions]
     const row = prefetched ?? (await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where }))
-    if (!row) return { deleted: false, hook: 'skipped' as HookStatus }
+    if (!row) return { deleted: false, hooks: { status: 'skipped', failed: [] } satisfies NotificationHookResult }
     const record = await model.present(row)
     const event: NotificationMutationContext<F, K, 'delete'> & { previous: typeof record } = {
         operation: 'delete',
@@ -383,6 +404,8 @@ export async function deleteRecord<TContext, F extends NotificationFields, K ext
     await authorize(options.access?.delete, event, actor.managed)
     await before(options.hooks?.delete?.before, event)
     const deleted = (await ctx.adapter.deleteMany({ model: 'notification', where })) > 0
-    const hook = deleted ? await after(ctx, options.hooks?.delete?.after, event) : 'skipped'
-    return { deleted, hook }
+    const hooks: NotificationHookResult = deleted
+        ? await after(ctx, options.hooks?.delete?.after, event, 'delete.after', options.onHookError)
+        : { status: 'skipped', failed: [] }
+    return { deleted, hooks }
 }

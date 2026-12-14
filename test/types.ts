@@ -8,7 +8,13 @@ import * as z from 'zod'
 
 import { notificationClient } from '../packages/better-notif/src/client'
 import { notification } from '../packages/better-notif/src/index'
-import type { NotificationFields, NotificationInput, NotificationTypes } from '../packages/better-notif/src/index'
+import type {
+    NotificationFields,
+    NotificationHookResult,
+    NotificationInput,
+    NotificationOperation,
+    NotificationTypes,
+} from '../packages/better-notif/src/index'
 
 type IsAny<T> = 0 extends 1 & T ? true : false
 type Concrete<T> = IsAny<T> extends true ? false : unknown extends T ? false : true
@@ -116,9 +122,21 @@ const typedAuth = betterAuth({
         }),
     ],
 })
-const typedClient = createAuthClient({ plugins: [notificationClient<typeof typedAuth>()] })
+const typedClient = createAuthClient({
+    plugins: [
+        notificationClient<typeof typedAuth>({
+            defaultQuery: { limit: 50, read: 'unread', fields: { amount: 12 } },
+        }),
+    ],
+})
 const typedReact = reactClient({ plugins: [notificationClient<typeof typedAuth>()] })
 const typedVue = vueClient({ plugins: [notificationClient<typeof typedAuth>()] })
+const readonlyServerAuth = {
+    options: {
+        plugins: [notification({ fields, types })] as const,
+    },
+}
+const readonlyClient = createAuthClient({ plugins: [notificationClient<typeof readonlyServerAuth>()] })
 type Input = NotificationInput<typeof fields, typeof types>
 type GenericClientPlugin = ReturnType<typeof notificationClient>
 const configuredAuth = betterAuth({ plugins: [configure(fields, types)] })
@@ -166,6 +184,9 @@ export async function schemaTypeContracts() {
     const item = sent.results[0]
     assertType<Concrete<typeof sent>>(true)
     assertType<Concrete<typeof item>>(true)
+    if (item?.status === 'created') {
+        assertType<Equal<typeof item.hooks, NotificationHookResult>>(true)
+    }
     if (
         item?.status === 'created' &&
         item.notification.schemaStatus === 'current' &&
@@ -203,7 +224,17 @@ export async function schemaTypeContracts() {
     const response = await typedClient.notification.list({ query: {} })
     assertType<Concrete<typeof response>>(true)
     assertType<Concrete<typeof response.data>>(true)
+    assertType<Equal<NonNullable<typeof response.data>['hooks'], NotificationHookResult>>(true)
     await typedClient.notification.list({ query: { fields: { amount: 12 }, cursor: 'opaque-cursor' } })
+    const readonlyRes = await readonlyClient.notification.list({ query: {} })
+    const readonlyItem = readonlyRes.data?.notifications[0]
+    if (readonlyItem?.schemaStatus === 'current' && readonlyItem.type === 'invoice') {
+        assertType<Equal<typeof readonlyItem.amount, number>>(true)
+    }
+    // @ts-expect-error defaultQuery enforces native filter types.
+    notificationClient<typeof typedAuth>({ defaultQuery: { fields: { amount: '12' } } })
+    // @ts-expect-error defaultQuery excludes non-returned fields.
+    notificationClient<typeof typedAuth>({ defaultQuery: { fields: { hidden: 'internal' } } })
     const view = typedClient.notification.createQuery({ fields: { slug: 'item' }, read: 'unread' })
     const viewed = view.notifications.get().data?.notifications[0]
     assertType<Concrete<typeof viewed>>(true)
@@ -296,9 +327,21 @@ export function typeContracts() {
 
 export function callbackTypeContracts() {
     notification({
+        schema: { modelName: 'app_notifications', fields: { userId: { fieldName: 'user_id' } } },
         access: { create: () => true, setRead: async () => false, list: async () => ({ where: [] }) },
         hooks: { create: { before: () => {}, after: async () => {} } },
+        onHookError: ({ operation, id, userId, hook, error }) => {
+            assertType<Equal<typeof operation, NotificationOperation>>(true)
+            assertType<Equal<typeof id, string | null>>(true)
+            assertType<Equal<typeof userId, string>>(true)
+            assertType<Equal<typeof hook, string>>(true)
+            assertType<Equal<typeof error, unknown>>(true)
+        },
     })
+    // @ts-expect-error schema.fields only accepts built-in notification fields.
+    notification({ schema: { fields: { unknown: { fieldName: 'unknown_col' } } } })
+    // @ts-expect-error schema.fields only accepts fieldName overrides.
+    notification({ schema: { fields: { userId: { type: 'number' } } } })
     // @ts-expect-error Access requires an explicit Boolean decision.
     notification({ access: { create: () => {} } })
     // @ts-expect-error Mutation access requires a Boolean, rather than an arbitrary value.

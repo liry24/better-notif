@@ -9,7 +9,13 @@ import { filterConditions, pageIds } from './query'
 import { identifier } from './schema'
 import { setState, deleteRecord } from './server'
 import type { NotificationActor } from './types'
-import type { HookStatus, Notification, NotificationContext, NotificationOptions, StoredNotification } from './types'
+import type {
+    Notification,
+    NotificationContext,
+    NotificationHookResult,
+    NotificationOptions,
+    StoredNotification,
+} from './types'
 
 const ids = z.array(identifier).min(1).max(100)
 const page = { limit: z.number().int().min(1).max(100).default(100), cursor: identifier.optional() }
@@ -43,8 +49,8 @@ export interface NotificationPage<F extends NotificationFields = {}, K extends N
     hasMore: boolean
 }
 export type NotificationMutation<F extends NotificationFields = {}, K extends NotificationTypes = {}> =
-    | { id: string; status: 'updated' | 'unchanged'; notification: Notification<F, K>; hook: HookStatus }
-    | { id: string; status: 'deleted'; hook: HookStatus }
+    | { id: string; status: 'updated' | 'unchanged'; notification: Notification<F, K>; hooks: NotificationHookResult }
+    | { id: string; status: 'deleted'; hooks: NotificationHookResult }
     | { id: string; status: 'not_found' }
     | { id: string; status: 'failed'; error: { code: string; message: string } }
 export interface NotificationBatchResult<F extends NotificationFields = {}, K extends NotificationTypes = {}> {
@@ -138,7 +144,7 @@ export async function mutateNotifications<TContext, F extends NotificationFields
             if (operation.field === 'delete') {
                 const result = await deleteRecord(ctx, options, model, row.userId, id, where, actor, row)
                 results.push(
-                    result.deleted ? { id, status: 'deleted', hook: result.hook } : { id, status: 'not_found' },
+                    result.deleted ? { id, status: 'deleted', hooks: result.hooks } : { id, status: 'not_found' },
                 )
                 continue
             }
@@ -158,7 +164,7 @@ export async function mutateNotifications<TContext, F extends NotificationFields
                 id,
                 status: result.changed ? 'updated' : 'unchanged',
                 notification: result.notification,
-                hook: result.hook,
+                hooks: result.hooks,
             })
         } catch (error) {
             const known = error instanceof APIError && error.body?.code?.startsWith('NOTIFICATION_')

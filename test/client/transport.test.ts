@@ -1,4 +1,5 @@
 import type { DBPrimitive } from '@better-auth/core/db'
+import { createFetch } from '@better-fetch/fetch'
 import type { BetterAuthOptions, BetterAuthPlugin } from 'better-auth'
 import { createAuthMiddleware } from 'better-auth/api'
 import { createAuthClient, parseJSON } from 'better-auth/client'
@@ -7,6 +8,7 @@ import { afterEach, expect, it, vi } from 'vite-plus/test'
 import * as z from 'zod'
 
 import { notificationClient } from '../../packages/better-notif/src/client'
+import { notificationFetchPlugin } from '../../packages/better-notif/src/client-transport'
 import { encodeNotificationDates, notificationDateHeader } from '../../packages/better-notif/src/transport'
 import { setup } from '../utils'
 
@@ -51,6 +53,65 @@ it('scopes relative-base requests and rejects bad metadata before success callba
     metadata = JSON.stringify({ v: 1, paths: [['__proto__']] })
     await expect(client.notification.list({ query: {} })).rejects.toThrow('notification date path')
     expect(onSuccess).not.toHaveBeenCalled()
+})
+
+it('restores dates when baseURL is omitted on same-origin relative URLs and deduplicates expose headers', async () => {
+    const iso = '2026-01-01T00:00:00.000Z'
+    const payload = {
+        notifications: [{ id: 'one', title: 'Test', createdAt: new Date(iso) }],
+        total: 1,
+        hasMore: false,
+        nextCursor: null,
+        hooks: { status: 'skipped', failed: [] },
+    }
+    const header = encodeNotificationDates(payload)
+    const $fetch = createFetch({
+        plugins: [notificationFetchPlugin],
+        customFetchImpl: async (input) => {
+            const rawUrl = input instanceof Request ? input.url : String(input)
+            if (rawUrl.startsWith('https://other.example.com')) {
+                return Response.json({ notifications: [{ createdAt: iso }] })
+            }
+            return Response.json(payload, {
+                headers: { [notificationDateHeader]: header },
+            })
+        },
+    })
+    const relative = await $fetch<typeof payload>('/api/auth/notification/list')
+    expect(relative.error).toBeNull()
+    expect(relative.data?.notifications[0]?.createdAt).toBeInstanceOf(Date)
+    const crossOrigin = await $fetch<{ notifications: { createdAt: string }[] }>(
+        'https://other.example.com/api/auth/notification/list',
+    )
+    expect(crossOrigin.data?.notifications[0]?.createdAt).toBe(iso)
+
+    const app = await setup()
+    close.push(app.close)
+    const options: BetterAuthOptions = app.ctx.options
+    const preExpose: BetterAuthPlugin = {
+        id: 'pre-expose-header',
+        hooks: {
+            after: [
+                {
+                    matcher: (ctx) => ctx.path === '/notification/list',
+                    handler: createAuthMiddleware(async (ctx) => {
+                        ctx.setHeader('access-control-expose-headers', `X-Other, ${notificationDateHeader}`)
+                    }),
+                },
+            ],
+        },
+    }
+    options.plugins = [preExpose, ...(options.plugins ?? [])]
+    const user = await app.user()
+    const response = await app.request('/notification/list', user.headers)
+    expect(response.status).toBe(200)
+    const exposed = response.headers.get('access-control-expose-headers') ?? ''
+    const tokens = exposed
+        .split(',')
+        .map((item) => item.trim().toLowerCase())
+        .filter(Boolean)
+    expect(tokens.filter((item) => item === notificationDateHeader)).toHaveLength(1)
+    expect(tokens).toContain('x-other')
 })
 
 it('preserves declared string/date contracts through native storage and ordinary clients without changing other auth routes', async () => {
@@ -340,8 +401,21 @@ it('keeps legacy invalid date fields readable with their ordinary JSON null valu
     })
 })
 
-it('reports completed mutation identities when application date fields exceed the metadata bound', async () => {
-    const field = 'date'.repeat(1600)
+it('reports completed mutation identities when application date fields exceed the 8 KiB metadata bound', async () => {
+    const okField = 'date'.repeat(1600)
+    const okApp = await setup({ fields: { [okField]: { type: 'date' } } })
+    close.push(okApp.close)
+    const okUser = await okApp.user()
+    await okApp.auth.api.sendNotification({
+        body: {
+            recipients: [okUser.id],
+            idempotencyKey: 'within-8k',
+            notification: { type: 'ok', title: 'OK', [okField]: new Date() } as any,
+        },
+    })
+    expect((await okApp.request('/notification/list', okUser.headers)).status).toBe(200)
+
+    const field = 'date'.repeat(2200)
     const app = await setup({ fields: { [field]: { type: 'date' } } })
     close.push(app.close)
     const user = await app.user()
@@ -361,7 +435,7 @@ it('reports completed mutation identities when application date fields exceed th
     expect(changed.status).toBe(500)
     expect(await changed.json()).toMatchObject({
         code: 'NOTIFICATION_TRANSPORT_LIMIT',
-        mutationResults: [{ id: item.notification.id, status: 'updated', hook: 'skipped' }],
+        mutationResults: [{ id: item.notification.id, status: 'updated', hooks: { status: 'skipped', failed: [] } }],
     })
     const batch = await app.request('/notification/set-archived-many', user.headers, {
         ids: [item.notification.id, 'missing'],
@@ -371,7 +445,7 @@ it('reports completed mutation identities when application date fields exceed th
     expect(await batch.json()).toMatchObject({
         code: 'NOTIFICATION_TRANSPORT_LIMIT',
         mutationResults: expect.arrayContaining([
-            { id: item.notification.id, status: 'updated', hook: 'skipped' },
+            { id: item.notification.id, status: 'updated', hooks: { status: 'skipped', failed: [] } },
             { id: 'missing', status: 'not_found' },
         ]),
         hasMore: false,

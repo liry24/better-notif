@@ -290,10 +290,10 @@ assert.equal(serialCursor, null)
 assert.deepEqual(serialIds, ['10', '2', '12', '11', '9', '8', '7', '6', '5', '4', '3', '1'])
 const read = await serialAuth.api.setUserNotificationsRead({ body: { userIds: [serialUser.id], filter: { read: 'unread' }, read: true } })
 assert.equal(read.results.length, 12)
-assert(read.results.every((result) => result.status === 'updated' && result.hook === 'completed' && result.notification.readAt instanceof Date))
+assert(read.results.every((result) => result.status === 'updated' && result.hooks.status === 'completed' && result.notification.readAt instanceof Date))
 const archived = await serialAuth.api.setUserNotificationsArchived({ body: { userIds: [serialUser.id], filter: { archived: 'unarchived' }, archived: true } })
 assert.equal(archived.results.length, 12)
-assert(archived.results.every((result) => result.status === 'updated' && result.hook === 'completed' && result.notification.archivedAt instanceof Date))
+assert(archived.results.every((result) => result.status === 'updated' && result.hooks.status === 'completed' && result.notification.archivedAt instanceof Date))
 assert.equal(stateHooks, 24)
 serialDatabase.close()
 `,
@@ -301,10 +301,13 @@ serialDatabase.close()
         await writeFile(
             join(directory, 'client.ts'),
             `import { createAuthClient } from 'better-auth/client'
+import type { notification } from 'better-notif'
 import { notificationClient } from 'better-notif/client'
 import type { auth, Concrete, Equal } from './consumer.ts'
 function assertType<T extends true>(proof: T) { return proof }
-export const client = createAuthClient({ plugins: [notificationClient<typeof auth>()] })
+export const client = createAuthClient({ plugins: [notificationClient<typeof auth>({ defaultQuery: { limit: 25, read: 'unread' } })] })
+declare const readonlyAuth: { options: { plugins: readonly [ReturnType<typeof notification>] } }
+export const readonlyClient = createAuthClient({ plugins: [notificationClient<typeof readonlyAuth>()] })
 assertType<Concrete<typeof client.notification.list>>(true)
 assertType<Concrete<Parameters<typeof client.notification.list>[0]>>(true)
 assertType<Concrete<typeof client.notification.setRead>>(true)
@@ -330,8 +333,8 @@ void client.notification.list({ query: {} }).then(({ data }) => {
     void amount; void input
   }
 })
-const hooks = view.unreadCount.get().data?.hook
-assertType<Equal<typeof hooks, 'completed' | 'failed' | 'skipped' | undefined>>(true)
+const hooks = view.unreadCount.get().data?.hooks
+assertType<Equal<typeof hooks, { status: 'completed' | 'failed' | 'skipped'; failed: string[] } | undefined>>(true)
 const state = client.useNotifications.get().data?.notifications[0]
 assertType<Concrete<typeof state>>(true)
 if (state?.schemaStatus === 'current' && state.type === 'post') { assertType<Equal<typeof state.slug, string>>(true); const slug: string = state.slug; void slug }
@@ -364,7 +367,7 @@ void client.sendNotification({})
             join(directory, 'auth.ts'),
             `import { betterAuth } from 'better-auth'
 import { notification } from 'better-notif'
-export const auth = betterAuth({ plugins: [notification({ fields: { score: { type: 'number', required: true } }, types: { post: { fields: { postId: { type: 'string' } } } } })] })
+export const auth = betterAuth({ plugins: [notification({ fields: { score: { type: 'number', required: true } }, schema: { fields: { userId: { fieldName: 'user_id' } } }, types: { post: { fields: { postId: { type: 'string' } } } } })] })
 `,
         )
         run(
@@ -385,6 +388,7 @@ export const auth = betterAuth({ plugins: [notification({ fields: { score: { typ
             directory,
         )
         const generated = await readFile(join(directory, 'generated-schema.ts'), 'utf8')
+        expect(generated).toMatch(/userId:\s*text\(["']user_id["']\)/u)
         expect(generated).toMatch(/postId:\s*text\(["']post_id["']\)/u)
         expect(generated).toMatch(/score:\s*(?:integer|real|numeric)\(["']score["']\)\.notNull\(\)/u)
         expect(generated).not.toMatch(/postId:[^\n]*notNull/u)

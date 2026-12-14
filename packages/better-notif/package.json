@@ -10,7 +10,9 @@
         "directory": "packages/better-notif"
     },
     "files": [
-        "dist"
+        "dist",
+        "LICENSE",
+        "README.md"
     ],
     "type": "module",
     "sideEffects": false,

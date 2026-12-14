@@ -47,7 +47,8 @@ import type { NotificationOptions, RecipientFilter } from './types'
 
 export type { NotificationAction, NotificationListQuery } from './schema'
 export type {
-    HookStatus,
+    NotificationHookResult,
+    NotificationHookStatus,
     Notification,
     NotificationList,
     NotificationCount,
@@ -97,7 +98,7 @@ export function notification<
         userId: string,
         actor: NotificationActor,
         run: (where: import('@better-auth/core/db/adapter').Where[]) => Promise<R>,
-    ): Promise<R & { hook: import('./types').HookStatus }> => {
+    ): Promise<R & { hooks: import('./types').NotificationHookResult }> => {
         const event: NotificationListContext = {
             operation: 'list',
             userId,
@@ -107,8 +108,8 @@ export function notification<
         const where = await listScope(options.access?.list, event, model)
         await before(options.hooks?.list?.before, event)
         const result = await run(where)
-        const hook = await after(ctx, options.hooks?.list?.after, event)
-        return { ...result, hook }
+        const hooks = await after(ctx, options.hooks?.list?.after, event, 'list.after', options.onHookError)
+        return { ...result, hooks }
     }
     return {
         id: 'notification',

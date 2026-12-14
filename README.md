@@ -45,7 +45,7 @@ npx auth@latest generate
 npx auth@latest migrate # Built-in SQLite adapter
 ```
 
-Put shared fields in root `fields`, or omit `types` to accept arbitrary type strings.
+Put shared fields in root `fields`, or omit `types` to accept arbitrary type strings. Use `schema.modelName` and `schema.fields` to map the table name or built-in column names (for example `{ userId: { fieldName: 'user_id' } }`).
 
 ### 2. Send from your server
 
@@ -79,7 +79,11 @@ import { notificationClient } from 'better-notif/client'
 import type { auth } from './auth'
 
 export const authClient = createAuthClient({
-  plugins: [notificationClient<typeof auth>()],
+  plugins: [
+    notificationClient<typeof auth>({
+      defaultQuery: { limit: 20, read: 'all' },
+    }),
+  ],
 })
 ```
 
@@ -99,8 +103,10 @@ await authClient.notification.delete({ id: 'notification-id' })
 ```
 
 - Every browser route requires a session and scopes queries to the current user.
+- Reactive hooks (`useNotifications()`, `useUnreadNotificationCount()`, `createQuery()`) wait for the Better Auth session and skip notification requests while unauthenticated or signed out, settling to `{ data: null, error: null, isPending: false }`.
+- Pass `defaultQuery` to `notificationClient({ defaultQuery })` to customize the default `useNotifications()` / `useUnreadNotificationCount()` query.
 - For independent filtered views, create a view with `authClient.notification.createQuery({ read: 'unread' })` and call `view.dispose()` on unmount.
-- Proxies and CORS configs must preserve and expose `x-better-notif-date-paths` so the client can restore `Date` values.
+- Proxies and CORS configs must preserve and expose `x-better-notif-date-paths` (date transport metadata is capped at 8 KiB) so the client can restore `Date` values.
 
 ## Access & Hooks
 
@@ -120,11 +126,15 @@ notification({
       },
     },
   },
+  onHookError: ({ operation, id, userId, hook, error }) => {
+    reportError(error, { operation, id, userId, hook })
+  },
 })
 ```
 
-- **`access.list`** returns `false` or `{ where: [...] }` (use `{ where: [] }` to allow all; returning `true` denies access). Other policies return a `boolean`.
-- **`hooks`** must not return a `boolean` (use `access` for authorization). `after` hook failures never roll back saved writes and report `hook: 'failed'`.
+- **`access.list`** returns `false` or `{ where: [...] }` (use `{ where: [] }` to allow all; returning `true` denies access). Other policies return a `boolean`. Policies that throw `APIError` rethrow it directly; any other error fails closed (`403 NOTIFICATION_ACCESS_DENIED`).
+- **`hooks`** must not return a `boolean` (use `access` for authorization). `before` hooks rethrow `APIError` directly and map any other error or `boolean` return to `500 NOTIFICATION_HOOK_FAILED`.
+- **`after` hook results** are reported on operations via `hooks: { status, failed }` (`NotificationHookResult`, where `status` is `'completed' | 'failed' | 'skipped'` (`NotificationHookStatus`) and `failed` lists failed hook names such as `'create.after'`). Failures never roll back saved writes and invoke `onHookError`.
 
 ## Trusted Server Management
 

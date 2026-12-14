@@ -7,21 +7,43 @@ import {
     parseNotificationTransport,
 } from './transport'
 
+function isNotificationRequest(request: { url: string | URL; baseURL?: string | undefined }): boolean {
+    const origin =
+        typeof location !== 'undefined' && typeof location.origin === 'string' && location.origin !== 'null'
+            ? location.origin
+            : 'http://notification.invalid'
+    let url: URL
+    try {
+        url = new URL(request.url, origin)
+    } catch {
+        return false
+    }
+    const pathname = url.pathname.replace(/\/$/u, '')
+    if (request.baseURL) {
+        let base: URL
+        try {
+            base = new URL(request.baseURL, origin)
+        } catch {
+            return false
+        }
+        const prefix = base.pathname.replace(/\/$/u, '')
+        return (
+            url.origin === base.origin &&
+            pathname.startsWith(prefix) &&
+            isNotificationPath(pathname.slice(prefix.length))
+        )
+    }
+    if (url.origin !== origin) return false
+    const index = pathname.lastIndexOf('/notification/')
+    return index >= 0 && isNotificationPath(pathname.slice(index))
+}
+
 export const notificationFetchPlugin = {
     id: 'notification-transport',
     name: 'Notification transport',
     hooks: {
         onResponse({ request, response }) {
-            if (!response.ok || !request.baseURL) return
-            const url = new URL(request.url, 'http://notification.invalid')
-            const base = new URL(request.baseURL, url)
-            const prefix = base.pathname.replace(/\/$/u, '')
-            if (
-                url.origin !== base.origin ||
-                !url.pathname.startsWith(prefix) ||
-                !isNotificationPath(url.pathname.slice(prefix.length).replace(/\/$/u, ''))
-            )
-                return
+            if (!response.ok || !isNotificationRequest(request)) return
             const paths = decodeNotificationDates(response.headers.get(notificationDateHeader))
             // This public hook runs before validation, success callbacks, and atom updates in both supported peers.
             request.jsonParser = (text) => parseNotificationTransport(text, paths)

@@ -142,7 +142,7 @@ export async function listNotifications<F extends NotificationFields, K extends 
     userId: string,
     query: NotificationListQuery<NotificationFieldsOf<F, K>>,
     accessWhere: Where[] = [],
-): Promise<Omit<NotificationList<F, K>, 'hook'>> {
+): Promise<Omit<NotificationList<F, K>, 'hooks'>> {
     const limit = query.limit ?? 20
     const where = [...notificationWhere(userId, query, model), ...accessWhere]
     const [rows, total] = await Promise.all([

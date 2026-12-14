@@ -41,6 +41,7 @@ it('restores only actual dates and rejects malformed metadata or prototype-trave
     const header = encodeNotificationDates(unicode)
     expect(header).not.toMatch(/[^\x20-\x7e]/u)
     expect(parseNotificationTransport(JSON.stringify(unicode), decodeNotificationDates(header))).toEqual(unicode)
+    expect(notificationDateLimit).toBe(8192)
     expect(() => encodeNotificationDates({ ['x'.repeat(notificationDateLimit)]: new Date(iso) })).toThrow(RangeError)
 })
 
