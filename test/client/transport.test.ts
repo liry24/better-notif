@@ -1,4 +1,5 @@
 import type { DBPrimitive } from '@better-auth/core/db'
+import { createFetch } from '@better-fetch/fetch'
 import type { BetterAuthOptions, BetterAuthPlugin } from 'better-auth'
 import { createAuthMiddleware } from 'better-auth/api'
 import { createAuthClient, parseJSON } from 'better-auth/client'
@@ -6,7 +7,9 @@ import * as v from 'valibot'
 import { afterEach, expect, it, vi } from 'vite-plus/test'
 import * as z from 'zod'
 
-import { notificationClient } from '../../packages/better-notif/src/client'
+import { notificationClient, notificationDateHeader as clientDateHeader } from '../../packages/better-notif/src/client'
+import { notificationFetchPlugin } from '../../packages/better-notif/src/client-transport'
+import { notificationDateHeader as serverDateHeader } from '../../packages/better-notif/src/index'
 import { encodeNotificationDates, notificationDateHeader } from '../../packages/better-notif/src/transport'
 import { setup } from '../utils'
 
@@ -18,7 +21,7 @@ afterEach(() => {
 it('scopes relative-base requests and rejects bad metadata before success callbacks', async () => {
     const iso = '2026-01-01T00:00:00.000Z'
     const data = {
-        notifications: [{ id: 'one', title: iso, createdAt: new Date(iso) }],
+        notifications: [{ id: 'one', type: iso, createdAt: new Date(iso) }],
         total: 1,
         hasMore: false,
         nextCursor: null,
@@ -41,7 +44,7 @@ it('scopes relative-base requests and rejects bad metadata before success callba
     })
     expect((await client.getSession()).data?.session.createdAt).toBeInstanceOf(Date)
     const result = await client.notification.list({ query: {} })
-    expect(result.data?.notifications[0]?.title).toBe(iso)
+    expect(result.data?.notifications[0]?.type).toBe(iso)
     expect(result.data?.notifications[0]?.createdAt).toBeInstanceOf(Date)
     onSuccess.mockClear()
     metadata = undefined
@@ -51,6 +54,65 @@ it('scopes relative-base requests and rejects bad metadata before success callba
     metadata = JSON.stringify({ v: 1, paths: [['__proto__']] })
     await expect(client.notification.list({ query: {} })).rejects.toThrow('notification date path')
     expect(onSuccess).not.toHaveBeenCalled()
+})
+
+it('restores dates when baseURL is omitted on same-origin relative URLs and deduplicates expose headers', async () => {
+    const iso = '2026-01-01T00:00:00.000Z'
+    const payload = {
+        notifications: [{ id: 'one', type: 'Test', createdAt: new Date(iso) }],
+        total: 1,
+        hasMore: false,
+        nextCursor: null,
+        hooks: { status: 'skipped', failed: [] },
+    }
+    const header = encodeNotificationDates(payload)
+    const $fetch = createFetch({
+        plugins: [notificationFetchPlugin],
+        customFetchImpl: async (input) => {
+            const parsed = new URL(input instanceof Request ? input.url : String(input), 'http://localhost')
+            if (parsed.origin === 'https://other.example.com') {
+                return Response.json({ notifications: [{ createdAt: iso }] })
+            }
+            return Response.json(payload, {
+                headers: { [notificationDateHeader]: header },
+            })
+        },
+    })
+    const relative = await $fetch<typeof payload>('/api/auth/notification/list')
+    expect(relative.error).toBeNull()
+    expect(relative.data?.notifications[0]?.createdAt).toBeInstanceOf(Date)
+    const crossOrigin = await $fetch<{ notifications: { createdAt: string }[] }>(
+        'https://other.example.com/api/auth/notification/list',
+    )
+    expect(crossOrigin.data?.notifications[0]?.createdAt).toBe(iso)
+
+    const app = await setup()
+    close.push(app.close)
+    const options: BetterAuthOptions = app.ctx.options
+    const preExpose: BetterAuthPlugin = {
+        id: 'pre-expose-header',
+        hooks: {
+            after: [
+                {
+                    matcher: (ctx) => ctx.path === '/notification/list',
+                    handler: createAuthMiddleware(async (ctx) => {
+                        ctx.setHeader('access-control-expose-headers', `X-Other, ${notificationDateHeader}`)
+                    }),
+                },
+            ],
+        },
+    }
+    options.plugins = [preExpose, ...(options.plugins ?? [])]
+    const user = await app.user()
+    const response = await app.request('/notification/list', user.headers)
+    expect(response.status).toBe(200)
+    const exposed = response.headers.get('access-control-expose-headers') ?? ''
+    const tokens = exposed
+        .split(',')
+        .map((item) => item.trim().toLowerCase())
+        .filter(Boolean)
+    expect(tokens.filter((item) => item === notificationDateHeader)).toHaveLength(1)
+    expect(tokens).toContain('x-other')
 })
 
 it('preserves declared string/date contracts through native storage and ordinary clients without changing other auth routes', async () => {
@@ -126,7 +188,6 @@ it('preserves declared string/date contracts through native storage and ordinary
     const user = await app.user()
     const notification = {
         type: 'example',
-        title: iso,
         label: precise,
         metadata,
         timestamps: [iso, precise, offset],
@@ -134,7 +195,6 @@ it('preserves declared string/date contracts through native storage and ordinary
         displayDate: new Date(iso),
         computedDate: iso,
         summary: { value: iso },
-        actions: [{ id: iso, label: precise, href: '/example' }],
     }
     const sent = await app.auth.api.sendNotification({
         body: { recipients: [user.id], idempotencyKey: 'transport', notification },
@@ -144,9 +204,8 @@ it('preserves declared string/date contracts through native storage and ordinary
         notification: { schemaStatus: 'current', metadata, timestamps: [iso, precise, offset], summary: iso },
     })
     expect(transformed).toHaveBeenCalledTimes(1)
-    const stored = app.database.prepare('SELECT metadata, actions FROM notification').get()
+    const stored = app.database.prepare('SELECT metadata FROM notification').get()
     expect(JSON.parse(String(stored?.metadata))).toEqual(metadata)
-    expect(JSON.parse(String(stored?.actions))).toEqual(notification.actions)
     const direct = await app.auth.api.listNotifications({ headers: user.headers, query: {} })
     expect(direct.notifications[0]).toMatchObject({
         schemaStatus: 'current',
@@ -262,7 +321,7 @@ it('transports full 100-record lists and mutation results within the header boun
                 body: {
                     recipients: [user.id],
                     idempotencyKey: `page-${index}`,
-                    notification: { type: 'page', title: 'Page' },
+                    notification: { type: 'page' },
                 },
             }),
         ),
@@ -317,7 +376,7 @@ it('keeps legacy invalid date fields readable with their ordinary JSON null valu
         body: {
             recipients: [user.id],
             idempotencyKey: 'legacy-date',
-            notification: { type: 'legacy', title: 'Legacy', dueAt: new Date() },
+            notification: { type: 'legacy', dueAt: new Date() },
         },
     })
     const client = createAuthClient({
@@ -340,8 +399,21 @@ it('keeps legacy invalid date fields readable with their ordinary JSON null valu
     })
 })
 
-it('reports completed mutation identities when application date fields exceed the metadata bound', async () => {
-    const field = 'date'.repeat(1600)
+it('reports completed mutation identities when application date fields exceed the 8 KiB metadata bound', async () => {
+    const okField = 'date'.repeat(1600)
+    const okApp = await setup({ fields: { [okField]: { type: 'date' } } })
+    close.push(okApp.close)
+    const okUser = await okApp.user()
+    await okApp.auth.api.sendNotification({
+        body: {
+            recipients: [okUser.id],
+            idempotencyKey: 'within-8k',
+            notification: { type: 'ok', [okField]: new Date() } as any,
+        },
+    })
+    expect((await okApp.request('/notification/list', okUser.headers)).status).toBe(200)
+
+    const field = 'date'.repeat(2200)
     const app = await setup({ fields: { [field]: { type: 'date' } } })
     close.push(app.close)
     const user = await app.user()
@@ -349,7 +421,7 @@ it('reports completed mutation identities when application date fields exceed th
         body: {
             recipients: [user.id],
             idempotencyKey: 'large-date-field',
-            notification: { type: 'large', title: 'Large', [field]: new Date() } as any,
+            notification: { type: 'large', [field]: new Date() } as any,
         },
     })
     const item = created.results[0]!
@@ -361,7 +433,7 @@ it('reports completed mutation identities when application date fields exceed th
     expect(changed.status).toBe(500)
     expect(await changed.json()).toMatchObject({
         code: 'NOTIFICATION_TRANSPORT_LIMIT',
-        mutationResults: [{ id: item.notification.id, status: 'updated', hook: 'skipped' }],
+        mutationResults: [{ id: item.notification.id, status: 'updated', hooks: { status: 'skipped', failed: [] } }],
     })
     const batch = await app.request('/notification/set-archived-many', user.headers, {
         ids: [item.notification.id, 'missing'],
@@ -371,7 +443,7 @@ it('reports completed mutation identities when application date fields exceed th
     expect(await batch.json()).toMatchObject({
         code: 'NOTIFICATION_TRANSPORT_LIMIT',
         mutationResults: expect.arrayContaining([
-            { id: item.notification.id, status: 'updated', hook: 'skipped' },
+            { id: item.notification.id, status: 'updated', hooks: { status: 'skipped', failed: [] } },
             { id: 'missing', status: 'not_found' },
         ]),
         hasMore: false,
@@ -381,4 +453,111 @@ it('reports completed mutation identities when application date fields exceed th
         .notifications[0]!
     expect(saved.readAt).toBeInstanceOf(Date)
     expect(saved.archivedAt).toBeInstanceOf(Date)
+})
+
+it('handles SSR relative baseURL with absolute URLs, empty date header diagnostics, and legacy string dates on 100-item pages', async () => {
+    expect(serverDateHeader).toBe(notificationDateHeader)
+    expect(clientDateHeader).toBe(notificationDateHeader)
+
+    const iso = '2026-01-01T00:00:00.000Z'
+    const payload = {
+        notifications: [{ id: 'ssr-1', type: 'test', createdAt: new Date(iso) }],
+        total: 1,
+        hasMore: false,
+        nextCursor: null,
+        hooks: { status: 'skipped', failed: [] },
+    }
+    const header = encodeNotificationDates(payload)
+    vi.stubGlobal('location', undefined)
+    try {
+        let sendEmptyHeader = false
+        const $fetch = createFetch({
+            baseURL: '/auth',
+            plugins: [notificationFetchPlugin],
+            customFetchImpl: async (input) => {
+                const url = input instanceof Request ? input.url : String(input)
+                const parsed = new URL(url, 'http://localhost:3000')
+                if (parsed.hostname === 'evil.com' || parsed.pathname.startsWith('/auth2/')) {
+                    return Response.json({ notifications: [{ createdAt: iso }] })
+                }
+                return Response.json(payload, {
+                    headers: sendEmptyHeader ? { [notificationDateHeader]: '' } : { [notificationDateHeader]: header },
+                })
+            },
+        })
+        const ssrRel = await $fetch<typeof payload>('/notification/list')
+        expect(ssrRel.data?.notifications[0]?.createdAt).toBeInstanceOf(Date)
+
+        const crossOriginAbs = await $fetch<{ notifications: { createdAt: string }[] }>(
+            'http://localhost:3000/auth/notification/list',
+        )
+        expect(crossOriginAbs.data?.notifications[0]?.createdAt).toBe(iso)
+
+        const evilAbs = await $fetch<{ notifications: { createdAt: string }[] }>(
+            'https://evil.com/auth/notification/list',
+        )
+        expect(evilAbs.data?.notifications[0]?.createdAt).toBe(iso)
+
+        const wrongPrefix = await $fetch<{ notifications: { createdAt: string }[] }>('/auth2/notification/list')
+        expect(wrongPrefix.data?.notifications[0]?.createdAt).toBe(iso)
+
+        const protocolRelative = await $fetch<{ notifications: { createdAt: string }[] }>(
+            '//evil.com/auth/notification/list',
+        )
+        expect(protocolRelative.data?.notifications[0]?.createdAt).toBe(iso)
+
+        const leadingSpaceBaseFetch = createFetch({
+            baseURL: ' https://app.example/auth',
+            plugins: [notificationFetchPlugin],
+            customFetchImpl: async () => Response.json({ notifications: [{ createdAt: iso }] }),
+        })
+        const leadingSpaceEvil = await leadingSpaceBaseFetch<{ notifications: { createdAt: string }[] }>(
+            'https://evil.com/auth/notification/list',
+        )
+        expect(leadingSpaceEvil.data?.notifications[0]?.createdAt).toBe(iso)
+
+        sendEmptyHeader = true
+        await expect($fetch('/notification/list')).rejects.toThrow('Access-Control-Expose-Headers')
+    } finally {
+        vi.unstubAllGlobals()
+    }
+
+    const app = await setup({ fields: { dueAt: { type: 'date', required: false } } })
+    close.push(app.close)
+    const user = await app.user()
+    for (let i = 0; i < 99; i++) {
+        await app.auth.api.sendNotification({
+            body: {
+                recipients: [user.id],
+                idempotencyKey: `page-date-${i}`,
+                notification: { type: 'dated', dueAt: new Date(iso) },
+            },
+        })
+    }
+    app.database
+        .prepare(
+            'INSERT INTO notification (id, userId, idempotencyKey, type, dueAt, createdAt, readAt, archivedAt) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)',
+        )
+        .run('legacy-bad-date', user.id, 'legacy-bad-date', 'dated', 'not-a-date', iso)
+    const client = createAuthClient({
+        baseURL: 'http://localhost:3000',
+        plugins: [notificationClient<typeof app.auth>()],
+        fetchOptions: {
+            customFetchImpl: (input, init) => {
+                const request = new Request(input, init)
+                for (const [key, value] of user.headers) request.headers.set(key, value)
+                return app.auth.handler(request)
+            },
+        },
+    })
+    const page = await client.notification.list({ query: { limit: 100 } })
+    expect(page.error).toBeNull()
+    expect(page.data?.notifications).toHaveLength(100)
+    const badRow = page.data?.notifications.find((item) => item.id === 'legacy-bad-date')
+    expect(badRow).toMatchObject({ schemaStatus: 'legacy', dueAt: null })
+    expect(
+        page.data?.notifications
+            .filter((item) => item.id !== 'legacy-bad-date')
+            .every((item) => item.schemaStatus === 'current' && item.dueAt instanceof Date),
+    ).toBe(true)
 })

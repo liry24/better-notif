@@ -40,7 +40,7 @@ it.each(['read', 'archived'] as const)(
                 {
                     id,
                     status: 'updated',
-                    hook: 'completed',
+                    hooks: { status: 'completed', failed: [] },
                     notification: expect.objectContaining(state),
                 },
             ])
@@ -91,7 +91,7 @@ it('rechecks management filters at the write and skips after hooks when the reco
         {
             id: row.notification.id,
             status: 'unchanged',
-            hook: 'skipped',
+            hooks: { status: 'skipped', failed: [] },
             notification: expect.objectContaining({ readAt: null, archivedAt: expect.any(Date) }),
         },
     ])
@@ -194,7 +194,6 @@ it('bounds bulk processing, preserves cursor progress through deletions, and ret
             model: 'notification',
             data: {
                 ...content,
-                body: null,
                 userId: user.id,
                 idempotencyKey: `seed-${n}`,
                 createdAt: new Date('2026-01-01'),
@@ -237,4 +236,72 @@ it('physically deletes records and allows the same idempotency key to create aga
     expect(await app.ctx.adapter.count({ model: 'notification' })).toBe(0)
     expect((await app.auth.api.sendNotification({ body })).results[0]?.status).toBe('created')
     expect(hook).toHaveBeenCalledTimes(2)
+})
+
+it('batch-prefetches rows for mutateNotifications with and without explicit ids without N+1 findOne queries', async () => {
+    const app = await setup()
+    cleanups.push(app.close)
+    const user = await app.user()
+    const ids: string[] = []
+    for (let i = 0; i < 20; i++) {
+        const res = await app.auth.api.sendNotification({
+            body: { recipients: [user.id], idempotencyKey: `m-${i}`, notification: content },
+        })
+        const item = res.results[0]!
+        if (item.status !== 'created') throw new Error('Expected created')
+        ids.push(item.notification.id)
+    }
+
+    const findManySpy = vi.spyOn(app.ctx.adapter, 'findMany')
+    const findOneSpy = vi.spyOn(app.ctx.adapter, 'findOne')
+    const updateManySpy = vi.spyOn(app.ctx.adapter, 'updateMany')
+    const deleteManySpy = vi.spyOn(app.ctx.adapter, 'deleteMany')
+
+    const readRes = await app.auth.api.setNotificationsRead({
+        headers: user.headers,
+        body: { ids: [...ids, 'missing-id'], read: true },
+    })
+    expect(readRes.results).toHaveLength(21)
+    expect(readRes.results.filter((r) => r.status === 'updated')).toHaveLength(20)
+    expect(readRes.results.filter((r) => r.status === 'not_found')).toHaveLength(1)
+    expect(findManySpy.mock.calls.filter(([query]) => query.model === 'notification')).toHaveLength(1)
+    expect(findOneSpy.mock.calls.filter(([query]) => query.model === 'notification')).toHaveLength(0)
+    expect(updateManySpy.mock.calls.filter(([query]) => query.model === 'notification')).toHaveLength(20)
+
+    findManySpy.mockClear()
+    findOneSpy.mockClear()
+    deleteManySpy.mockClear()
+
+    const delRes = await app.auth.api.deleteUserNotifications({
+        body: { userIds: [user.id] },
+    })
+    expect(delRes.results).toHaveLength(20)
+    expect(delRes.results.every((r) => r.status === 'deleted')).toBe(true)
+    expect(findManySpy.mock.calls.filter(([query]) => query.model === 'notification')).toHaveLength(1)
+    expect(findOneSpy.mock.calls.filter(([query]) => query.model === 'notification')).toHaveLength(0)
+    expect(deleteManySpy.mock.calls.filter(([query]) => query.model === 'notification')).toHaveLength(20)
+})
+
+it('reports not_found instead of failed when a notification is deleted concurrently after batch prefetch', async () => {
+    const app = await setup()
+    cleanups.push(app.close)
+    const user = await app.user()
+    const sent = await app.auth.api.sendNotification({
+        body: { recipients: [user.id], idempotencyKey: 'concurrent-del', notification: content },
+    })
+    const created = sent.results[0]!
+    if (created.status !== 'created') throw new Error('Expected created notification')
+
+    const origUpdateMany = app.ctx.adapter.updateMany.bind(app.ctx.adapter)
+    const spy = vi.spyOn(app.ctx.adapter, 'updateMany').mockImplementationOnce(async (query) => {
+        app.database.prepare('DELETE FROM notification WHERE id = ?').run(created.notification.id)
+        return origUpdateMany(query)
+    })
+
+    const result = await app.auth.api.setNotificationsRead({
+        headers: user.headers,
+        body: { ids: [created.notification.id], read: true },
+    })
+    spy.mockRestore()
+    expect(result.results).toEqual([{ id: created.notification.id, status: 'not_found' }])
 })

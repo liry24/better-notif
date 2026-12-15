@@ -22,7 +22,7 @@ function mutationOutcome(value: unknown): Record<string, unknown> {
                 {
                     ...('id' in value.notification ? { id: value.notification.id } : {}),
                     status: 'changed' in value && value.changed ? 'updated' : 'unchanged',
-                    ...('hook' in value ? { hook: value.hook } : {}),
+                    ...('hooks' in value ? { hooks: value.hooks } : {}),
                 },
             ],
         }
@@ -46,16 +46,24 @@ export const notificationTransport = {
                         throw new APIError('INTERNAL_SERVER_ERROR', {
                             code: 'NOTIFICATION_TRANSPORT_LIMIT',
                             message:
-                                'Notification date metadata exceeds 6 KiB. Mutations are not rolled back; inspect mutationResults. Use a smaller page or batch, or reduce date fields.',
+                                'Notification date metadata exceeds 8 KiB. Mutations are not rolled back; inspect mutationResults. Use a smaller page or batch, or reduce date fields.',
                             ...mutationOutcome(value),
                         })
                     }
                     ctx.setHeader(notificationDateHeader, metadata)
                     const exposed = ctx.context.responseHeaders?.get('access-control-expose-headers')
-                    ctx.setHeader(
-                        'access-control-expose-headers',
-                        exposed ? `${exposed}, ${notificationDateHeader}` : notificationDateHeader,
-                    )
+                    const items = exposed
+                        ? exposed
+                              .split(',')
+                              .map((header) => header.trim())
+                              .filter(Boolean)
+                        : []
+                    if (!items.some((header) => header.toLowerCase() === notificationDateHeader)) {
+                        ctx.setHeader(
+                            'access-control-expose-headers',
+                            items.length ? `${items.join(', ')}, ${notificationDateHeader}` : notificationDateHeader,
+                        )
+                    }
                 }),
             },
         ],

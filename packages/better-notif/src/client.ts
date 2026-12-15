@@ -1,47 +1,72 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- Better Auth inference markers and its untyped client store require narrowing. */
-import type { BetterAuthClientPlugin, BetterAuthOptions, ClientStore } from 'better-auth'
+import type { BetterAuthClientPlugin, BetterAuthPlugin, ClientStore } from 'better-auth'
 import type { AuthQueryState } from 'better-auth/client'
 import { atom, onMount } from 'nanostores'
 import type { WritableAtom } from 'nanostores'
 
 import { createNotificationQuery } from './client-query'
-import type { NotificationQuery } from './client-query'
+import type { AuthStatus, NotificationQuery } from './client-query'
 import { notificationFetchPlugin } from './client-transport'
 import type { NotificationFields, NotificationTypes, NotificationFieldsOf } from './fields'
 import type { notification } from './index'
 import type { NotificationListQuery } from './schema'
 
-export type { NotificationAction, NotificationListQuery } from './schema'
+export type { NotificationListQuery } from './schema'
+export { notificationDateHeader } from './transport'
 export type { NotificationInput, NotificationFields, NotificationFieldFilters, NotificationTypes } from './fields'
-export type { HookStatus, Notification, NotificationList, NotificationCount } from './types'
+export { isCurrentNotification, matchNotification } from './types'
+export type {
+    CurrentNotification,
+    InferCurrentNotification,
+    InferLegacyNotification,
+    InferNotification,
+    InferNotificationInput,
+    LegacyNotification,
+    NotificationHookResult,
+    NotificationHookStatus,
+    Notification,
+    NotificationList,
+    NotificationCount,
+} from './types'
 export type { NotificationQuery } from './client-query'
 export type { NotificationBatchResult, NotificationMutation } from './management'
 
+export interface NotificationClientOptions<F extends NotificationFields = {}> {
+    defaultQuery?: NotificationListQuery<F> | undefined
+}
+
 type DefaultAuth = { options: { plugins: [ReturnType<typeof notification<undefined, {}, {}>>] } }
-type ServerPlugin<A extends { options: BetterAuthOptions }> = Extract<
+type AuthConstraint = { options: { plugins?: readonly BetterAuthPlugin[] | undefined } }
+type ServerPlugin<A extends AuthConstraint> = Extract<
     NonNullable<A['options']['plugins']>[number],
     { id: 'notification' }
 >
-type FieldsOf<A extends { options: BetterAuthOptions }> =
+type FieldsOf<A extends AuthConstraint> =
     ServerPlugin<A> extends {
-        options: { fields?: infer F extends NotificationFields }
+        options: { fields?: infer F }
     }
-        ? F
+        ? [NonNullable<F>] extends [never]
+            ? {}
+            : NonNullable<F> extends NotificationFields
+              ? NonNullable<F>
+              : {}
         : {}
-type KindsOf<A extends { options: BetterAuthOptions }> =
+type KindsOf<A extends AuthConstraint> =
     ServerPlugin<A> extends {
-        options: { types?: infer K extends NotificationTypes }
+        options: { types?: infer K }
     }
-        ? K
+        ? [NonNullable<K>] extends [never]
+            ? {}
+            : NonNullable<K> extends NotificationTypes
+              ? NonNullable<K>
+              : {}
         : {}
 
 type ClientFetch = Parameters<NonNullable<BetterAuthClientPlugin['getAtoms']>>[0]
-type NotificationView<A extends { options: BetterAuthOptions }> = ReturnType<
-    typeof createNotificationQuery<FieldsOf<A>, KindsOf<A>>
->
+type NotificationView<A extends AuthConstraint> = ReturnType<typeof createNotificationQuery<FieldsOf<A>, KindsOf<A>>>
 
 // A named return type keeps generic factory extraction concrete in emitted declarations.
-interface NotificationClientPlugin<A extends { options: BetterAuthOptions }> {
+interface NotificationClientPlugin<A extends AuthConstraint> {
     id: 'notification'
     $InferServerPlugin: ServerPlugin<A>
     getAtoms: ($fetch: ClientFetch) => {
@@ -57,6 +82,7 @@ interface NotificationClientPlugin<A extends { options: BetterAuthOptions }> {
         store: ClientStore,
     ) => {
         notification: {
+            readonly $InferServerPlugin?: ServerPlugin<A> | undefined
             refetch: (nextQuery?: NotificationListQuery<NotificationFieldsOf<FieldsOf<A>, KindsOf<A>>>) => Promise<void>
             createQuery: (
                 query?: NotificationListQuery<NotificationFieldsOf<FieldsOf<A>, KindsOf<A>>>,
@@ -67,12 +93,13 @@ interface NotificationClientPlugin<A extends { options: BetterAuthOptions }> {
     fetchPlugins: (typeof notificationFetchPlugin)[]
 }
 
-export function notificationClient<
-    A extends { options: BetterAuthOptions } = DefaultAuth,
->(): NotificationClientPlugin<A> {
+export function notificationClient<A extends AuthConstraint = DefaultAuth>(
+    options?: NotificationClientOptions<NotificationFieldsOf<FieldsOf<A>, KindsOf<A>>>,
+): NotificationClientPlugin<A> {
     type F = FieldsOf<A>
     type K = KindsOf<A>
     type View = ReturnType<typeof createNotificationQuery<F, K>>
+    const defaultQuery: NotificationListQuery<NotificationFieldsOf<F, K>> = options?.defaultQuery ?? {}
     return {
         id: 'notification',
         $InferServerPlugin: {} as ServerPlugin<A>,
@@ -80,7 +107,7 @@ export function notificationClient<
         getAtoms($fetch) {
             const signal = atom(false)
             const epoch = atom(0)
-            const view = createNotificationQuery<F, K>($fetch, signal, epoch, {})
+            const view = createNotificationQuery<F, K>($fetch, signal, epoch, defaultQuery)
             return {
                 $notificationSignal: signal,
                 $notificationEpoch: epoch,
@@ -96,25 +123,66 @@ export function notificationClient<
             const defaults = (store.atoms.$notificationDefault as WritableAtom<View>).get()
             const views = (store.atoms.$notificationViews as WritableAtom<Set<View>>).get()
             const session = store.atoms.session as WritableAtom<AuthQueryState<{ user: { id: string } }>>
+            let signalMounted = false
+            let refreshingSession = false
+            let userId: string | null | undefined
+            const authStatus = (): AuthStatus => {
+                const state = session.value
+                if (!state || state.isPending || refreshingSession) return 'pending'
+                return state.data?.user?.id ? 'authenticated' : 'unauthenticated'
+            }
             const reset = () => {
                 epoch.set(epoch.get() + 1)
                 for (const view of views) view.reset()
             }
-            let userId: string | null | undefined
+            const clear = () => {
+                epoch.set(epoch.get() + 1)
+                for (const view of views) view.clear()
+            }
+            defaults.bindAuth(authStatus)
             onMount(signal, () => {
-                return session.subscribe((state) => {
-                    if (state.isPending) return
+                signalMounted = true
+                const unsubscribe = session.subscribe((state) => {
+                    if (state.isPending || (refreshingSession && state.isRefetching)) return
+                    const wasRefreshing = refreshingSession
+                    refreshingSession = false
                     const next = state.data?.user.id ?? null
-                    if (next !== userId) {
+                    if (next === null) {
+                        if (userId !== null || wasRefreshing) {
+                            if (userId !== undefined) defaults.replace(defaultQuery)
+                            userId = null
+                            clear()
+                        }
+                        return
+                    }
+                    if (userId === undefined) {
+                        userId = next
+                        if (wasRefreshing) reset()
+                        store.notify('$notificationSignal')
+                        return
+                    }
+                    if (next !== userId || wasRefreshing) {
+                        if (next !== userId) defaults.replace(defaultQuery)
                         userId = next
                         reset()
                         store.notify('$notificationSignal')
                     }
                 })
+                return () => {
+                    signalMounted = false
+                    refreshingSession = false
+                    userId = undefined
+                    unsubscribe()
+                }
             })
+            let initializedSessionSignal = false
             store.listen('$sessionSignal', () => {
+                if (!initializedSessionSignal) {
+                    initializedSessionSignal = true
+                    return
+                }
+                if (signalMounted) refreshingSession = true
                 reset()
-                store.notify('$notificationSignal')
             })
             return {
                 notification: {
@@ -125,9 +193,16 @@ export function notificationClient<
                     createQuery(
                         query: NotificationListQuery<NotificationFieldsOf<F, K>> = {},
                     ): NotificationQuery<F, K> {
-                        const view = createNotificationQuery<F, K>($fetch, signal, epoch, query, () => {
-                            views.delete(view)
-                        })
+                        const view = createNotificationQuery<F, K>(
+                            $fetch,
+                            signal,
+                            epoch,
+                            query,
+                            () => {
+                                views.delete(view)
+                            },
+                            authStatus,
+                        )
                         views.add(view)
                         return view.api
                     },

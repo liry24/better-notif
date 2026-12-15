@@ -1,5 +1,5 @@
 /* oxlint-disable no-await-in-loop -- Field validators run in declaration order before any recipient writes. */
-import type { BetterAuthPluginDBSchema, DBFieldAttribute, DBPrimitive, InferDBValueType } from '@better-auth/core/db'
+import type { BetterAuthPluginDBSchema, DBFieldAttribute, InferDBValueType } from '@better-auth/core/db'
 import type { Where } from '@better-auth/core/db/adapter'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import { APIError } from 'better-auth/api'
@@ -8,7 +8,7 @@ import { contentSchema, identifier, schema as baseSchema } from './schema'
 import type { BaseContent, BaseInput } from './schema'
 import type { Notification, StoredNotification } from './types'
 
-export type NotificationField = DBFieldAttribute & { validate?: StandardSchemaV1 }
+export type NotificationField = DBFieldAttribute & { validate?: StandardSchemaV1 | undefined }
 export type NotificationFields = Record<string, NotificationField>
 export type NotificationFilterField<F extends NotificationFields> = {
     [N in keyof F & string]: F[N]['returned'] extends false
@@ -21,10 +21,15 @@ export type NotificationFilterField<F extends NotificationFields> = {
 }[keyof F & string]
 export type NotificationFieldFilters<F extends NotificationFields = {}> = keyof F extends never
     ? Record<string, never>
-    : { [N in NotificationFilterField<F>]?: InferDBValueType<F[N]['type']> | null }
-export type NotificationTypes = Record<string, { fields?: NotificationFields }>
+    : { [N in NotificationFilterField<F>]?: InferDBValueType<F[N]['type']> | null | undefined }
+export type NotificationTypes = Record<string, { fields?: NotificationFields | undefined }>
 export interface NotificationSchema {
-    modelName?: string
+    modelName?: string | undefined
+    fields?:
+        | Partial<{
+              [K in keyof typeof baseSchema.notification.fields]: Pick<DBFieldAttribute, 'fieldName'> | undefined
+          }>
+        | undefined
 }
 
 type TypeFields<K extends NotificationTypes, T extends keyof K> = K[T] extends {
@@ -42,11 +47,13 @@ export type NotificationFieldsOf<F extends NotificationFields, K extends Notific
     >
 }
 
-type InputValue<A extends NotificationField> = A extends { validate: infer V extends StandardSchemaV1 }
-    ? StandardSchemaV1.InferInput<V>
-    : A extends { validator: { input: infer V extends StandardSchemaV1 } }
-      ? StandardSchemaV1.InferInput<V>
-      : InferDBValueType<A['type']> | (A['required'] extends false ? null : never)
+type InputValue<A extends NotificationField> =
+    | (A extends { validate: infer V extends StandardSchemaV1 }
+          ? StandardSchemaV1.InferInput<V>
+          : A extends { validator: { input: infer V extends StandardSchemaV1 } }
+            ? StandardSchemaV1.InferInput<V>
+            : InferDBValueType<A['type']>)
+    | (A['required'] extends false ? null : never)
 type OutputValue<A extends NotificationField> = A extends { validator: { output: infer V extends StandardSchemaV1 } }
     ? StandardSchemaV1.InferOutput<V>
     : A extends { validate: infer V extends StandardSchemaV1 }
@@ -71,7 +78,9 @@ type RequiredInput<F extends NotificationFields> = {
 type InputFields<F extends NotificationFields> = {
     [N in keyof F as N extends RequiredInput<F> ? N : never]: NonNullable<InputValue<F[N]>>
 } & {
-    [N in keyof F as F[N]['input'] extends false ? never : N extends RequiredInput<F> ? never : N]?: InputValue<F[N]>
+    [N in keyof F as F[N]['input'] extends false ? never : N extends RequiredInput<F> ? never : N]?:
+        | InputValue<F[N]>
+        | undefined
 }
 type OutputFields<F extends NotificationFields> = {
     [N in keyof F as F[N]['returned'] extends false ? never : N]: F[N]['required'] extends false
@@ -120,41 +129,82 @@ function invalid(message: string): never {
 // Used only for explicitly declared JSON fields. Other native fields retain their own types, including Date.
 const forbiddenKeys = new Set(['__proto__', 'prototype', 'constructor'])
 const maxJsonDepth = 32
+const maxJsonNodes = 10_000
 
-function isJSON(value: unknown, ancestors = new Set<object>(), visited = new Set<object>(), depth = 0): boolean {
-    if (value === null || typeof value === 'string' || typeof value === 'boolean') return true
-    if (typeof value === 'number') return Number.isFinite(value)
-    if (typeof value !== 'object' || depth >= maxJsonDepth || ancestors.has(value)) return false
-    if (visited.has(value)) return true
-    if (
-        !Array.isArray(value) &&
-        Object.getPrototypeOf(value) !== Object.prototype &&
-        Object.getPrototypeOf(value) !== null
-    )
-        return false
+type JSONScalar = string | number | boolean | null
+type JSONContainer = Record<string, unknown> | unknown[]
+type JSONResult = { ok: true; value: JSONScalar | JSONContainer } | { ok: false }
+
+function normalizeJSON(value: unknown, ancestors = new Set<object>(), depth = 0, budget = { count: 0 }): JSONResult {
+    if (budget.count >= maxJsonNodes) return { ok: false }
+    budget.count++
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return { ok: true, value }
+    if (typeof value === 'number') return Number.isFinite(value) ? { ok: true, value } : { ok: false }
+    if (typeof value !== 'object' || depth >= maxJsonDepth || ancestors.has(value)) return { ok: false }
+    if (Array.isArray(value)) {
+        if (Object.getPrototypeOf(value) !== Array.prototype) return { ok: false }
+        if (value.length > maxJsonNodes - budget.count) return { ok: false }
+        const keys = Reflect.ownKeys(value)
+        if (keys.length !== value.length + 1) return { ok: false }
+        for (const key of keys) {
+            if (key === 'length') continue
+            if (typeof key !== 'string' || !/^(0|[1-9]\d*)$/u.test(key)) return { ok: false }
+            const index = Number(key)
+            if (!Number.isInteger(index) || index >= value.length) return { ok: false }
+            const descriptor = Object.getOwnPropertyDescriptor(value, key)
+            if (!descriptor || descriptor.enumerable !== true || !('value' in descriptor)) return { ok: false }
+        }
+        ancestors.add(value)
+        const out: unknown[] = []
+        for (let i = 0; i < value.length; i++) {
+            const child = normalizeJSON(value[i], ancestors, depth + 1, budget)
+            if (!child.ok) {
+                ancestors.delete(value)
+                return { ok: false }
+            }
+            out.push(child.value)
+        }
+        ancestors.delete(value)
+        return { ok: true, value: out }
+    }
+    const prototype: unknown = Object.getPrototypeOf(value)
+    if (prototype !== Object.prototype && prototype !== null) return { ok: false }
     ancestors.add(value)
-    const keys = Reflect.ownKeys(value)
-    const valid =
-        keys.every((key) => {
-            if (Array.isArray(value) && key === 'length') return true
-            const descriptor = Object.getOwnPropertyDescriptor(value, key)!
-            return (
-                typeof key === 'string' &&
-                !forbiddenKeys.has(key) &&
-                descriptor.enumerable === true &&
-                'value' in descriptor &&
-                (!Array.isArray(value) || /^(0|[1-9]\d*)$/u.test(key)) &&
-                isJSON(descriptor.value, ancestors, visited, depth + 1)
-            )
-        }) &&
-        (!Array.isArray(value) || keys.length === value.length + 1)
+    const out: Record<string, unknown> = {}
+    for (const key of Reflect.ownKeys(value)) {
+        if (typeof key !== 'string' || forbiddenKeys.has(key)) {
+            ancestors.delete(value)
+            return { ok: false }
+        }
+        const descriptor = Object.getOwnPropertyDescriptor(value, key)
+        if (!descriptor || descriptor.enumerable !== true || !('value' in descriptor)) {
+            ancestors.delete(value)
+            return { ok: false }
+        }
+        if (descriptor.value === undefined) {
+            if (budget.count >= maxJsonNodes) {
+                ancestors.delete(value)
+                return { ok: false }
+            }
+            budget.count++
+            continue
+        }
+        const child = normalizeJSON(descriptor.value, ancestors, depth + 1, budget)
+        if (!child.ok) {
+            ancestors.delete(value)
+            return { ok: false }
+        }
+        out[key] = child.value
+    }
     ancestors.delete(value)
-    if (valid) visited.add(value)
-    return valid
+    return { ok: true, value: out }
 }
 
-function isJSONContainer(value: unknown): value is Extract<DBPrimitive, Record<string, unknown> | unknown[]> {
-    return value !== null && typeof value === 'object' && isJSON(value)
+function normalizeJSONContainer(value: unknown): JSONContainer | undefined {
+    if (value === null || typeof value !== 'object') return undefined
+    const result = normalizeJSON(value)
+    if (!result.ok || result.value === null || typeof result.value !== 'object') return undefined
+    return result.value
 }
 
 function matchesField(value: unknown, field: DBFieldAttribute): boolean {
@@ -170,11 +220,11 @@ function matchesField(value: unknown, field: DBFieldAttribute): boolean {
         case 'date':
             return value instanceof Date && Number.isFinite(value.getTime())
         case 'json':
-            return isJSONContainer(value)
+            return normalizeJSONContainer(value) !== undefined
         case 'string[]':
-            return Array.isArray(value) && isJSON(value) && value.every((v) => typeof v === 'string')
+            return Array.isArray(value) && normalizeJSON(value).ok && value.every((v) => typeof v === 'string')
         case 'number[]':
-            return Array.isArray(value) && isJSON(value) && value.every((v) => typeof v === 'number')
+            return Array.isArray(value) && normalizeJSON(value).ok && value.every((v) => typeof v === 'number')
         default:
             return false
     }
@@ -237,6 +287,18 @@ const storage = ({
     validate: _validate,
     ...attribute
 }: NotificationField) => attribute
+export const allowAllScope: { readonly where: readonly [] } = Object.freeze({ where: Object.freeze([] as const) })
+
+/** Builds a deduplicated `in` list-access scope, or `false` when empty (up to 100 unique values; larger lists fail with `403` during scope validation). */
+export function scopeIn<F extends string, V extends string | number>(
+    field: F,
+    values: readonly V[],
+): false | { where: [{ field: F; operator: 'in'; value: V[] }] } {
+    const unique = [...new Set(values)]
+    if (!unique.length) return false
+    return { where: [{ field, operator: 'in', value: unique }] }
+}
+
 const denyScope = (): never => {
     throw new APIError('FORBIDDEN', {
         code: 'NOTIFICATION_ACCESS_DENIED',
@@ -266,7 +328,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
         if (
             !identifier.safeParse(type).success ||
             type.length > 100 ||
-            ['__proto__', 'prototype', 'constructor'].includes(type)
+            ['__proto__', 'prototype', 'constructor', 'legacy'].includes(type)
         )
             throw new Error(`Invalid notification type: ${type}`)
         for (const [name, attribute] of Object.entries(definition.fields ?? {})) {
@@ -277,6 +339,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
         }
     }
     const logicalFields = (type: string) => ({ ...shared, ...registry?.[type]?.fields })
+    const baseFields: Record<string, DBFieldAttribute> = { ...baseSchema.notification.fields }
     const reserved = new Set([
         'id',
         'schemaStatus',
@@ -285,7 +348,35 @@ export function createNotificationModel<F extends NotificationFields, K extends 
         'constructor',
         ...Object.keys(baseSchema.notification.fields),
     ])
-    const columns = new Set([...reserved].map((key) => key.toLowerCase()))
+    const columns = new Set(['id', 'schemastatus', '__proto__', 'prototype', 'constructor'])
+    const fieldOverrides = config?.fields
+    if (fieldOverrides !== undefined) {
+        if (!fieldOverrides || typeof fieldOverrides !== 'object' || Array.isArray(fieldOverrides))
+            throw new Error('Invalid notification schema fields')
+        for (const [name, override] of Object.entries(fieldOverrides)) {
+            if (!Object.hasOwn(baseSchema.notification.fields, name))
+                throw new Error(`Invalid notification schema field: ${name}`)
+            if (override === undefined) continue
+            if (!override || typeof override !== 'object' || Array.isArray(override))
+                throw new Error(`Invalid notification schema field: ${name}`)
+            if (Object.keys(override).some((key) => key !== 'fieldName'))
+                throw new Error(`Invalid notification schema field option: ${name}`)
+            if (override.fieldName !== undefined) {
+                if (typeof override.fieldName !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(override.fieldName))
+                    throw new Error(`Invalid notification column: ${override.fieldName}`)
+                baseFields[name] = { ...baseFields[name]!, fieldName: override.fieldName }
+            }
+        }
+    }
+    for (const [name, attribute] of Object.entries(baseFields)) {
+        const column = attribute.fieldName ?? name
+        if (!/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(column) || columns.has(column.toLowerCase()))
+            throw new Error(`Conflicting notification column: ${column}`)
+        columns.add(column.toLowerCase())
+    }
+    for (const key of Object.keys(baseSchema.notification.fields)) {
+        columns.add(key.toLowerCase())
+    }
     for (const [name, attribute] of Object.entries(fields)) {
         if (reserved.has(name) || !/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(name))
             throw new Error(`Invalid notification field name: ${name}`)
@@ -301,14 +392,20 @@ export function createNotificationModel<F extends NotificationFields, K extends 
             field.transform = {
                 ...field.transform,
                 input: async (value) => {
-                    if (value === null && !Object.hasOwn(shared, name)) return null
-                    const transformed = await transform(value)
-                    if (!matchesField(transformed, field)) invalid(`Invalid transformed notification field: ${name}`)
+                    if (value === null && !field.required) return null
+                    let transformed = await transform(value)
+                    if (field.type === 'json' && transformed !== null && transformed !== undefined) {
+                        const normalized = normalizeJSONContainer(transformed)
+                        if (normalized === undefined) invalid(`Invalid transformed notification field: ${name}`)
+                        transformed = normalized
+                    } else if (!matchesField(transformed, field)) {
+                        invalid(`Invalid transformed notification field: ${name}`)
+                    }
                     return transformed
                 },
             }
         }
-        if (field.transform?.output && !Object.hasOwn(shared, name)) {
+        if (field.transform?.output && !field.required) {
             const output = field.transform.output
             field.transform = { ...field.transform, output: (value) => (value === null ? null : output(value)) }
         }
@@ -331,7 +428,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
             ...baseSchema.notification,
             ...(modelName ? { modelName } : {}),
             fields: Object.fromEntries(
-                Object.entries({ ...baseSchema.notification.fields, ...fields }).map(
+                Object.entries({ ...baseFields, ...fields }).map(
                     ([name, field]: [string, DBFieldAttribute]): [string, DBFieldAttribute] => {
                         if (!['json', 'string[]', 'number[]'].includes(String(field.type))) return [name, field]
                         const output = field.transform?.output
@@ -342,13 +439,18 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                                 transform: {
                                     ...field.transform,
                                     async output(value) {
-                                        if (value === null && !Object.hasOwn(shared, name)) return null
+                                        if (
+                                            (value === null || (field.type === 'json' && value === 'null')) &&
+                                            !field.required
+                                        )
+                                            return null
                                         const transformed = output ? await output(value) : value
                                         if (typeof transformed !== 'string') return transformed
                                         // Core's fallback JSON decoder revives strings as Dates. Parse containers first.
                                         try {
                                             const parsed: unknown = JSON.parse(transformed)
-                                            if (isJSONContainer(parsed)) return parsed
+                                            const normalized = normalizeJSONContainer(parsed)
+                                            if (normalized !== undefined) return normalized
                                         } catch {
                                             // Let the native adapter retain its handling of malformed historical values.
                                         }
@@ -388,13 +490,19 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                 : typeof field.defaultValue === 'function'
                   ? field.defaultValue()
                   : field.defaultValue
-            if (suppliedValue && field.validator?.input) value = await validate(field.validator.input, value)
+            if (suppliedValue && field.validator?.input && !(value == null && field.required === false))
+                value = await validate(field.validator.input, value)
             if (value === null || value === undefined) {
                 if (field.required) invalid(`Required notification field: ${name}`)
                 value = null
             }
-            if (!field.transform?.input && !matchesField(value, field))
+            if (field.type === 'json' && value !== null && !field.transform?.input) {
+                const normalized = normalizeJSONContainer(value)
+                if (normalized === undefined) invalid(`Invalid notification field type: ${name}`)
+                value = normalized
+            } else if (!field.transform?.input && !matchesField(value, field)) {
                 invalid(`Invalid notification field type: ${name}`)
+            }
             // Hash only supplied, validated values: generated defaults and adapter transforms need not be repeatable.
             if (suppliedValue) supplied[name] = value
             values[name] = value
@@ -404,31 +512,42 @@ export function createNotificationModel<F extends NotificationFields, K extends 
 
     async function present(row: StoredNotification): Promise<Notification<F, K>> {
         const parsed = contentSchema.safeParse(row)
-        const content = parsed.success
-            ? parsed.data
-            : {
-                  type: typeof row.type === 'string' ? row.type : '',
-                  title: typeof row.title === 'string' ? row.title : '',
-                  body: typeof row.body === 'string' ? row.body : null,
-                  actions: [],
-              }
+        const content = parsed.success ? parsed.data : { type: typeof row.type === 'string' ? row.type : '' }
         let current = parsed.success && (!registry || Object.hasOwn(registry, row.type))
         const declared = current ? logicalFields(row.type) : fields
         const values: Record<string, unknown> = {}
         for (const [name, field] of Object.entries(declared)) {
             if (field.returned === false) continue
             let value: unknown = row[name] ?? null
-            if ((field.required && value === null) || (!field.validator?.output && !matchesField(value, field)))
-                current = false
+            if (field.required && value === null) current = false
+            if (!field.validator?.output) {
+                if (field.type === 'json' && value !== null) {
+                    const normalized = normalizeJSONContainer(value)
+                    if (normalized === undefined) current = false
+                    else value = normalized
+                } else if (!matchesField(value, field)) {
+                    current = false
+                    if (field.type === 'date') value = null
+                }
+            }
             if (value !== null && field.validator?.output) {
                 try {
                     value = (await validate(field.validator.output, value)) ?? null
-                    if (
-                        (value === null && field.required) ||
-                        (value !== null && !(value instanceof Date ? Number.isFinite(value.getTime()) : isJSON(value)))
-                    ) {
-                        current = false
-                        value = null
+                    if (value === null) {
+                        if (field.required) current = false
+                    } else if (value instanceof Date) {
+                        if (!Number.isFinite(value.getTime())) {
+                            current = false
+                            value = null
+                        }
+                    } else {
+                        const normalized = normalizeJSON(value)
+                        if (normalized.ok) {
+                            value = normalized.value
+                        } else {
+                            current = false
+                            value = null
+                        }
                     }
                 } catch {
                     current = false
@@ -507,7 +626,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
         if (!Array.isArray(terms) || terms.length > 20) return denyScope()
         const scopeFields: Record<string, DBFieldAttribute> = {
             id: { type: 'string' },
-            ...baseSchema.notification.fields,
+            ...baseFields,
             ...fields,
         }
         return terms.map((term: unknown) => {

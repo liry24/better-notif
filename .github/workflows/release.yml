@@ -100,7 +100,7 @@ jobs:
               run: |
                   tarball=$(jq -er 'if length == 1 then .[0] else error("Expected one release tarball") end' <<< "$PACKED_FILES")
                   NOTIFICATION_TARBALL="$RUNNER_TEMP/uppt-pack/$tarball" NOTIFICATION_NODE_VERSION=22.16.0 vp run test:consumer
-            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+            - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
               with: { node-version: '22.0.0' }
             - name: Verify the same artifact at the library runtime minimum
               env:
