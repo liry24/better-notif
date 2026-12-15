@@ -28,25 +28,25 @@
     },
     "devDependencies": {
         "@better-auth/core": "1.7.30",
-        "@types/node": "^26.6.11",
-        "@types/react": "^19.3.3",
+        "@types/node": "^26.6.12",
+        "@types/react": "^19.3.4",
         "@types/react-dom": "^19.3.0",
         "better-auth": "1.7.30",
-        "knip": "^6.53.0",
+        "knip": "^6.56.0",
         "pkg-pr-new": "^0.0.95",
         "react": "^19.3.1",
         "react-dom": "^19.3.1",
         "sherif": "^1.13.0",
         "typescript": "^7.0.2",
         "valibot": "^1.6.0",
-        "vite": "npm:@voidzero-dev/vite-plus-core@8.4.0",
-        "vite-plus": "1.9.0",
+        "vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
+        "vite-plus": "1.10.0",
         "vitest": "5.1.2",
         "vue": "^3.5.47",
         "zod": "^4.6.7"
     },
     "overrides": {
-        "vite": "npm:@voidzero-dev/vite-plus-core@8.4.0",
+        "vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
         "vitest": "5.1.2"
     },
     "engines": {
