@@ -476,7 +476,8 @@ it('handles SSR relative baseURL with absolute URLs, empty date header diagnosti
             plugins: [notificationFetchPlugin],
             customFetchImpl: async (input) => {
                 const url = input instanceof Request ? input.url : String(input)
-                if (url.includes('evil.com') || url.includes('/auth2/')) {
+                const parsed = new URL(url, 'http://localhost:3000')
+                if (parsed.hostname === 'evil.com' || parsed.pathname.startsWith('/auth2/')) {
                     return Response.json({ notifications: [{ createdAt: iso }] })
                 }
                 return Response.json(payload, {
