@@ -472,9 +472,15 @@ export async function typeExtractionAndUxContracts() {
     >(true)
     assertType<Equal<InferNotificationInput<typeof typedAuth>, NotificationInput<typeof fields, typeof types>>>(true)
     assertType<Equal<InferNotificationInput<typeof typedPlugin>, NotificationInput<typeof fields, typeof types>>>(true)
+    assertType<Equal<InferNotificationInput<typeof typedClient>, NotificationInput<typeof fields, typeof types>>>(true)
+    assertType<Equal<InferNotificationInput<typeof typedReact>, NotificationInput<typeof fields, typeof types>>>(true)
+    assertType<Equal<InferNotificationInput<typeof typedVue>, NotificationInput<typeof fields, typeof types>>>(true)
     assertType<
         Equal<ClientInferNotificationInput<typeof typedClientPlugin>, NotificationInput<typeof fields, typeof types>>
     >(true)
+    assertType<Equal<ClientInferNotificationInput<typeof typedClient>, NotificationInput<typeof fields, typeof types>>>(
+        true,
+    )
 
     // Clean fallbacks for minimal plugin markers
     assertType<Equal<InferNotification<{ id: 'notification' }>, Notification>>(true)
@@ -538,7 +544,10 @@ export async function typeExtractionAndUxContracts() {
         assertType<Equal<typeof openItem.actions, NotificationAction[]>>(true)
     }
     const matchedOpen = matchNotification(openItem, {
-        announcement: (item) => item.title,
+        announcement: (item) => {
+            assertType<Equal<typeof item.type, 'announcement'>>(true)
+            return item.title
+        },
         legacy: (item) => item.type,
     })
     assertType<Equal<typeof matchedOpen, string>>(true)

@@ -144,6 +144,11 @@ it('enforces aligned traversal limits and rejects non-array wildcards', () => {
 
     expect(() => encodeNotificationDates({ '*': date })).toThrow(RangeError)
     expect(() => encodeNotificationDates({ '*': { nested: date } })).toThrow(RangeError)
+    expect(() =>
+        encodeNotificationDates(Object.defineProperty({}, '__proto__', { value: date, enumerable: true })),
+    ).toThrow(RangeError)
+    expect(() => encodeNotificationDates({ constructor: date })).toThrow(RangeError)
+    expect(() => encodeNotificationDates({ prototype: { nested: date } })).toThrow(RangeError)
     expect(encodeNotificationDates({ '*': 'plain-text' })).toBe('{"v":1,"paths":[]}')
 
     const maxPaths = Object.fromEntries(Array.from({ length: notificationDatePathLimit }, (_, i) => [`d${i}`, date]))

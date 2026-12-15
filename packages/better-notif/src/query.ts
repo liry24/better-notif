@@ -48,8 +48,15 @@ export function compareUtf8(a: string, b: string): number {
     return a.length - b.length
 }
 
+const unsignedInt = /^(?:0|[1-9]\d*)$/u
+
 export function compareId(a: string, b: string, serial: boolean): number {
-    return serial ? Number(a) - Number(b) : compareUtf8(a, b)
+    if (!serial) return compareUtf8(a, b)
+    const aNum = unsignedInt.test(a)
+    const bNum = unsignedInt.test(b)
+    if (aNum && bNum) return a.length !== b.length ? a.length - b.length : compareUtf8(a, b)
+    if (aNum !== bNum) return aNum ? -1 : 1
+    return compareUtf8(a, b)
 }
 
 function decodeCursor(cursor?: string) {

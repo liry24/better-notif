@@ -281,3 +281,27 @@ it('batch-prefetches rows for mutateNotifications with and without explicit ids 
     expect(findOneSpy.mock.calls.filter(([query]) => query.model === 'notification')).toHaveLength(0)
     expect(deleteManySpy.mock.calls.filter(([query]) => query.model === 'notification')).toHaveLength(20)
 })
+
+it('reports not_found instead of failed when a notification is deleted concurrently after batch prefetch', async () => {
+    const app = await setup()
+    cleanups.push(app.close)
+    const user = await app.user()
+    const sent = await app.auth.api.sendNotification({
+        body: { recipients: [user.id], idempotencyKey: 'concurrent-del', notification: content },
+    })
+    const created = sent.results[0]!
+    if (created.status !== 'created') throw new Error('Expected created notification')
+
+    const origUpdateMany = app.ctx.adapter.updateMany.bind(app.ctx.adapter)
+    const spy = vi.spyOn(app.ctx.adapter, 'updateMany').mockImplementationOnce(async (query) => {
+        app.database.prepare('DELETE FROM notification WHERE id = ?').run(created.notification.id)
+        return origUpdateMany(query)
+    })
+
+    const result = await app.auth.api.setNotificationsRead({
+        headers: user.headers,
+        body: { ids: [created.notification.id], read: true },
+    })
+    spy.mockRestore()
+    expect(result.results).toEqual([{ id: created.notification.id, status: 'not_found' }])
+})

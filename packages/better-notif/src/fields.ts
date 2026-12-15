@@ -289,6 +289,7 @@ const storage = ({
 }: NotificationField) => attribute
 export const allowAllScope: { readonly where: readonly [] } = Object.freeze({ where: Object.freeze([] as const) })
 
+/** Builds a deduplicated `in` list-access scope, or `false` when empty (up to 100 unique values; larger lists fail with `403` during scope validation). */
 export function scopeIn<F extends string, V extends string | number>(
     field: F,
     values: readonly V[],
@@ -327,7 +328,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
         if (
             !identifier.safeParse(type).success ||
             type.length > 100 ||
-            ['__proto__', 'prototype', 'constructor'].includes(type)
+            ['__proto__', 'prototype', 'constructor', 'legacy'].includes(type)
         )
             throw new Error(`Invalid notification type: ${type}`)
         for (const [name, attribute] of Object.entries(definition.fields ?? {})) {
@@ -391,7 +392,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
             field.transform = {
                 ...field.transform,
                 input: async (value) => {
-                    if (value === null && !Object.hasOwn(shared, name)) return null
+                    if (value === null && !field.required) return null
                     let transformed = await transform(value)
                     if (field.type === 'json' && transformed !== null && transformed !== undefined) {
                         const normalized = normalizeJSONContainer(transformed)
@@ -404,7 +405,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                 },
             }
         }
-        if (field.transform?.output && !Object.hasOwn(shared, name)) {
+        if (field.transform?.output && !field.required) {
             const output = field.transform.output
             field.transform = { ...field.transform, output: (value) => (value === null ? null : output(value)) }
         }
@@ -438,7 +439,11 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                                 transform: {
                                     ...field.transform,
                                     async output(value) {
-                                        if (value === null && !Object.hasOwn(shared, name)) return null
+                                        if (
+                                            (value === null || (field.type === 'json' && value === 'null')) &&
+                                            !field.required
+                                        )
+                                            return null
                                         const transformed = output ? await output(value) : value
                                         if (typeof transformed !== 'string') return transformed
                                         // Core's fallback JSON decoder revives strings as Dates. Parse containers first.

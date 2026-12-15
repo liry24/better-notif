@@ -50,10 +50,12 @@ export interface DrainSendSummary {
     completed: boolean
 }
 
-function validateLimit(rawLimit: number | undefined): number {
-    const value = rawLimit ?? 100
-    if (!Number.isFinite(value) || value < 1) throw new RangeError('Notification batch limit must be positive')
-    return Math.min(Math.trunc(value), 100)
+function validateLimit(limit: number | undefined): number {
+    if (limit === undefined) return 100
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new RangeError('Notification batch limit must be an integer between 1 and 100')
+    }
+    return limit
 }
 
 function validateMaxPages(maxPages: number | undefined): number | undefined {

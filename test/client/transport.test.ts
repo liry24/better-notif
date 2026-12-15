@@ -485,12 +485,20 @@ it('handles SSR relative baseURL with absolute URLs, empty date header diagnosti
                 })
             },
         })
-        const ssrAbs = await $fetch<typeof payload>('http://localhost:3000/auth/notification/list')
-        expect(ssrAbs.data?.notifications[0]?.createdAt).toBeInstanceOf(Date)
+        const ssrRel = await $fetch<typeof payload>('/notification/list')
+        expect(ssrRel.data?.notifications[0]?.createdAt).toBeInstanceOf(Date)
 
-        const wrongPrefix = await $fetch<{ notifications: { createdAt: string }[] }>(
-            'http://localhost:3000/auth2/notification/list',
+        const crossOriginAbs = await $fetch<{ notifications: { createdAt: string }[] }>(
+            'http://localhost:3000/auth/notification/list',
         )
+        expect(crossOriginAbs.data?.notifications[0]?.createdAt).toBe(iso)
+
+        const evilAbs = await $fetch<{ notifications: { createdAt: string }[] }>(
+            'https://evil.com/auth/notification/list',
+        )
+        expect(evilAbs.data?.notifications[0]?.createdAt).toBe(iso)
+
+        const wrongPrefix = await $fetch<{ notifications: { createdAt: string }[] }>('/auth2/notification/list')
         expect(wrongPrefix.data?.notifications[0]?.createdAt).toBe(iso)
 
         const protocolRelative = await $fetch<{ notifications: { createdAt: string }[] }>(
@@ -498,10 +506,18 @@ it('handles SSR relative baseURL with absolute URLs, empty date header diagnosti
         )
         expect(protocolRelative.data?.notifications[0]?.createdAt).toBe(iso)
 
-        sendEmptyHeader = true
-        await expect($fetch('http://localhost:3000/auth/notification/list')).rejects.toThrow(
-            'Access-Control-Expose-Headers',
+        const leadingSpaceBaseFetch = createFetch({
+            baseURL: ' https://app.example/auth',
+            plugins: [notificationFetchPlugin],
+            customFetchImpl: async () => Response.json({ notifications: [{ createdAt: iso }] }),
+        })
+        const leadingSpaceEvil = await leadingSpaceBaseFetch<{ notifications: { createdAt: string }[] }>(
+            'https://evil.com/auth/notification/list',
         )
+        expect(leadingSpaceEvil.data?.notifications[0]?.createdAt).toBe(iso)
+
+        sendEmptyHeader = true
+        await expect($fetch('/notification/list')).rejects.toThrow('Access-Control-Expose-Headers')
     } finally {
         vi.unstubAllGlobals()
     }

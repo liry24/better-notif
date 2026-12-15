@@ -58,8 +58,8 @@ export function notificationDatePaths(value: unknown): string[][] {
                 const paths: string[][] = []
                 for (const [key, child] of Object.entries(node)) {
                     const childPaths = visit(child, depth + 1)
-                    if (childPaths.length > 0 && key === '*')
-                        throw new RangeError('Invalid notification date wildcard key')
+                    if (childPaths.length > 0 && (key === '*' || !safeKey(key)))
+                        throw new RangeError('Invalid notification date path key')
                     for (const path of childPaths) paths.push([key, ...path])
                 }
                 return paths

@@ -444,3 +444,102 @@ it('paginates array and all-user deliveries via iterateSendNotification and drai
         completed: false,
     })
 })
+
+it('isolates prefetched recipient context across loadContext, filter, and lifecycle hooks and validates delivery limits and serial IDs', async () => {
+    const beforeDates: number[] = []
+    const afterDates: number[] = []
+    const filterAccountCounts: number[] = []
+    const app = await setup({
+        loadContext: (recipient) => {
+            recipient.user.createdAt.setFullYear(1999)
+            recipient.accounts.length = 0
+            recipient.sessions.length = 0
+            return { mutable: { tag: 'original' } }
+        },
+        hooks: {
+            create: {
+                before: ({ recipient }) => {
+                    beforeDates.push(recipient.user.createdAt.getFullYear())
+                    expect(recipient.accounts).toHaveLength(1)
+                    expect(recipient.sessions).toHaveLength(1)
+                    expect(recipient.context).toEqual({ mutable: { tag: 'original' } })
+                },
+                after: ({ recipient }) => {
+                    afterDates.push(recipient.user.createdAt.getFullYear())
+                    expect(recipient.context).toEqual({ mutable: { tag: 'original' } })
+                },
+            },
+        },
+    })
+    cleanups.push(app.close)
+    const ids = await seedUsers(app, 2, true)
+    const sent = await app.auth.api.sendNotification({
+        body: {
+            recipients: ids,
+            idempotencyKey: 'isolated-ctx',
+            notification: content,
+            filter: (recipient) => {
+                filterAccountCounts.push(recipient.accounts.length)
+                recipient.user.createdAt.setFullYear(1975)
+                recipient.accounts.pop()
+                recipient.sessions.pop()
+                if (recipient.context) {
+                    recipient.context.mutable.tag = 'mutated-in-filter'
+                }
+                return true
+            },
+        },
+    })
+    expect(sent.results.every((entry) => entry.status === 'created')).toBe(true)
+    expect(filterAccountCounts).toEqual([1, 1])
+    expect(beforeDates.every((year) => year >= 2020)).toBe(true)
+    expect(afterDates).toEqual(beforeDates)
+
+    for (const badLimit of [0, -1, 1.5, 101, Number.NaN]) {
+        await expect(
+            drainSendNotification(app.auth.api.sendNotification, {
+                recipients: ids,
+                idempotencyKey: 'bad-limit',
+                notification: content,
+                limit: badLimit,
+            }),
+        ).rejects.toThrow(RangeError)
+    }
+
+    const serialDb = new DatabaseSync(':memory:')
+    cleanups.push(() => {
+        if (serialDb.isOpen) serialDb.close()
+    })
+    const serialAuth = betterAuth({
+        database: serialDb,
+        baseURL: 'http://localhost:3000',
+        secret: 'serial-delivery-secret-at-least-thirty-two-chars',
+        emailAndPassword: { enabled: true },
+        advanced: { database: { generateId: 'serial' } },
+        plugins: [notification()] as const,
+        logger: { disabled: true },
+    })
+    await (await getMigrations(serialAuth.options)).runMigrations()
+    const createdSerialIds: string[] = []
+    for (let i = 0; i < 3; i++) {
+        const signed = await serialAuth.api.signUpEmail({
+            body: { email: `serial-${i}@example.com`, password: 'a-long-test-password', name: `Serial ${i}` },
+        })
+        createdSerialIds.push(signed.user.id)
+    }
+    const serialSummary = await drainSendNotification(
+        serialAuth.api.sendNotification,
+        {
+            recipients: [...createdSerialIds, 'missing-1'],
+            idempotencyKey: 'serial-drain',
+            notification: content,
+            limit: 2,
+        },
+        { serial: true },
+    )
+    expect(serialSummary).toMatchObject({
+        counts: { created: 3, duplicate: 0, skipped: 0, hookFailed: 0, failed: 1 },
+        failures: [{ userId: 'missing-1', code: 'NOTIFICATION_USER_NOT_FOUND' }],
+        completed: true,
+    })
+})

@@ -18,24 +18,19 @@ function isNotificationRequest(request: { url: string | URL; baseURL?: string | 
         return false
     }
     const pathname = url.pathname.replace(/\/$/u, '')
-    if (request.baseURL !== undefined && request.baseURL !== '') {
+    if (request.baseURL !== undefined && request.baseURL.trim() !== '') {
         let base: URL
         try {
-            base = new URL(request.baseURL, origin)
+            base = new URL(request.baseURL.trim(), origin)
         } catch {
             return false
         }
         const prefix = base.pathname.replace(/\/$/u, '')
-        const isAbsoluteBase = /^[a-zA-Z][a-zA-Z\d+.-]*:|^\/\//u.test(request.baseURL.trim())
-        if (isAbsoluteBase || hasOrigin) {
-            return (
-                url.origin === base.origin &&
-                pathname.startsWith(prefix) &&
-                isNotificationPath(pathname.slice(prefix.length))
-            )
-        }
-        if (typeof request.url === 'string' && request.url.trimStart().startsWith('//')) return false
-        return pathname.startsWith(prefix) && isNotificationPath(pathname.slice(prefix.length))
+        return (
+            url.origin === base.origin &&
+            pathname.startsWith(prefix) &&
+            isNotificationPath(pathname.slice(prefix.length))
+        )
     }
     if (url.origin !== origin) return false
     const index = pathname.lastIndexOf('/notification/')

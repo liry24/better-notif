@@ -1,6 +1,6 @@
 import { expect, it } from 'vite-plus/test'
 
-import { compareUtf8 } from '../../packages/better-notif/src/query'
+import { compareId, compareUtf8, pageIds } from '../../packages/better-notif/src/query'
 
 const encoder = new TextEncoder()
 
@@ -53,4 +53,25 @@ it('matches TextEncoder UTF-8 byte order across ASCII, BMP, high BMP, and astral
             )
         }
     }
+})
+
+it('orders numeric and non-numeric IDs strictly and preserves precision past MAX_SAFE_INTEGER when serial is true', () => {
+    const ids = ['missing-2', '10', '2', 'missing-1', '9007199254740994', '9007199254740992', '9007199254740993']
+    const sorted = [...ids].toSorted((a, b) => compareId(a, b, true))
+    expect(sorted).toEqual([
+        '2',
+        '10',
+        '9007199254740992',
+        '9007199254740993',
+        '9007199254740994',
+        'missing-1',
+        'missing-2',
+    ])
+    for (const left of ids) {
+        for (const right of ids) {
+            expect(Math.sign(compareId(left, right, true))).toBe(-Math.sign(compareId(right, left, true)) || 0)
+        }
+    }
+    expect(pageIds(ids, undefined, 10, true)).toEqual(sorted)
+    expect(pageIds(ids, '9007199254740993', 10, true)).toEqual(['9007199254740994', 'missing-1', 'missing-2'])
 })

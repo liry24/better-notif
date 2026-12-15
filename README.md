@@ -49,7 +49,7 @@ npx auth@latest generate
 npx auth@latest migrate # Built-in SQLite adapter
 ```
 
-Built-in columns are headless (`id`, `userId`, `idempotencyKey`, `type`, `contentHash`, `createdAt`, `readAt`, `archivedAt`). Define your own payload fields such as `title`, `body`, or `actions` in root `fields` (shared across all types) or per type in `types`, or omit `types` to accept arbitrary type strings. Optional presets in `better-notif/presets` provide `inboxFields()`, `inboxActionField()`, `isSafeNotificationHref()`, and `safeHrefSchema` with `http:`/`https:`/root-relative URL validation. Use `schema.modelName` and `schema.fields` to map the table name or built-in column names (for example `{ userId: { fieldName: 'user_id' } }`).
+Built-in columns are headless (`id`, `userId`, `idempotencyKey`, `type`, `contentHash`, `createdAt`, `readAt`, `archivedAt`). Define your own payload fields such as `title`, `body`, or `actions` in root `fields` (shared across all types) or per type in `types`, or omit `types` to accept arbitrary type strings. Optional presets in `better-notif/presets` provide `inboxFields()`, `inboxActionField()` (validating optional unique `id` or unique `(label, href)` pairs), `isSafeNotificationHref()`, and `safeHrefSchema` with `http:`/`https:`/root-relative URL validation. Use `schema.modelName` and `schema.fields` to map the table name or built-in column names (for example `{ userId: { fieldName: 'user_id' } }`).
 
 For `type: 'json'` fields, plain-object properties with `undefined` values are omitted on normalization so `{ a: 1, b: undefined }` stores and hashes identically to `{ a: 1 }`; `undefined` array elements, non-finite numbers, cycles, `Date`, `BigInt`, and `Symbol` values are rejected. Fields with `required: false` and a `validate` schema pass `null` through without invoking the input validator.
 
@@ -72,7 +72,7 @@ const result = await auth.api.sendNotification({
 })
 ```
 
-- Each call scans up to **100 recipients**; paginate manually with `limit` and `nextCursor`, or stream/drain large audiences with `iterateSendNotification(auth.api.sendNotification, input, control)` and `drainSendNotification(...)` (supporting `signal`, `maxPages`, and `onPage`).
+- Each call scans up to **100 recipients**; paginate manually with `limit` and `nextCursor`, or stream/drain large audiences with `iterateSendNotification(auth.api.sendNotification, input, control)` and `drainSendNotification(...)` (supporting `signal`, `maxPages`, `serial` when `generateId === 'serial'`, and `onPage`).
 - Reusing an `idempotencyKey` with identical content returns `duplicate` without replaying hooks; different content returns `NOTIFICATION_IDEMPOTENCY_CONFLICT`.
 - Optional `filter` and `loadContext` callbacks select recipients and attach server-only context. Set `recipient: { accounts: false, sessions: false }` in `notification(...)` options to skip unused relation queries when callbacks do not inspect accounts or sessions.
 
@@ -140,7 +140,7 @@ notification({
 })
 ```
 
-- **`access.list`** returns `false` or `{ where: [...] }` (use `allowAllScope` / `{ where: [] }` to allow all, or `scopeIn(field, values)` to restrict to a deduplicated value list, returning `false` when empty; returning `true` denies access). Other policies return a `boolean`. Policies that throw `APIError` rethrow it directly; any other error fails closed (`403 NOTIFICATION_ACCESS_DENIED`).
+- **`access.list`** returns `false` or `{ where: [...] }` (use `allowAllScope` / `{ where: [] }` to allow all, or `scopeIn(field, values)` to restrict to a deduplicated value list of up to **100** unique values—larger lists fail scope validation with `403`, and empty lists return `false`; returning `true` denies access). Other policies return a `boolean`. Policies that throw `APIError` rethrow it directly; any other error fails closed (`403 NOTIFICATION_ACCESS_DENIED`).
 - **`hooks`** must not return a `boolean` (use `access` for authorization). `before` hooks rethrow `APIError` directly and map any other error or `boolean` return to `500 NOTIFICATION_HOOK_FAILED`.
 - **`after` hook results** are reported on operations via `hooks: { status, failed }` (`NotificationHookResult`, where `status` is `'completed' | 'failed' | 'skipped'` (`NotificationHookStatus`) and `failed` lists failed hook names (`NotificationAfterHook`) such as `'create.after'`). Failures never roll back saved writes and invoke `onHookError`.
 

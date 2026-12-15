@@ -15,6 +15,7 @@ it('accepts safe relative and HTTP(S) hrefs while rejecting XSS, open redirects,
         'https://example.com',
         'http://localhost:3000/callback?a=1#b',
         'https://example.com:8443/path',
+        '/items/🎉',
         '/'.padEnd(2048, 'a'),
     ]) {
         expect(isSafeNotificationHref(valid), valid).toBe(true)
@@ -48,6 +49,11 @@ it('accepts safe relative and HTTP(S) hrefs while rejecting XSS, open redirects,
         '/foo\nbar',
         '/foo\u0000bar',
         '/foo\u007fbar',
+        '/foo\u0080bar',
+        '/foo\u009fbar',
+        '/foo\ud800bar',
+        '/foo\udc00bar',
+        '/foo\udc00\ud800bar',
         '/'.padEnd(2049, 'a'),
         123 as unknown as string,
     ]) {
@@ -111,4 +117,30 @@ it('validates safeHrefSchema, inboxFields, and inboxActionField cleanly', async 
     ).toHaveProperty('issues')
     expect(() => inboxActionField(0)).toThrow(RangeError)
     expect(() => inboxActionField(1.5)).toThrow(RangeError)
+    expect(
+        await actionField.actions.validate['~standard'].validate([
+            { id: ' view ', label: 'View', href: '/items/1' },
+            { id: 'open', label: 'View', href: '/items/1' },
+        ]),
+    ).toEqual({
+        value: [
+            { id: 'view', label: 'View', href: '/items/1' },
+            { id: 'open', label: 'View', href: '/items/1' },
+        ],
+    })
+    expect(
+        await actionField.actions.validate['~standard'].validate([
+            { id: 'dup', label: 'A', href: '/a' },
+            { id: 'dup', label: 'B', href: '/b' },
+        ]),
+    ).toHaveProperty('issues')
+    expect(
+        await actionField.actions.validate['~standard'].validate([
+            { label: 'View', href: '/items/1' },
+            { label: 'View', href: '/items/1' },
+        ]),
+    ).toHaveProperty('issues')
+    expect(
+        await actionField.actions.validate['~standard'].validate([{ id: '   ', label: 'Blank', href: '/a' }]),
+    ).toHaveProperty('issues')
 })

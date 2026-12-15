@@ -827,4 +827,61 @@ it('rejects invalid or colliding schema.fields overrides at configuration time',
             schema: { fields: { userId: { fieldName: 'user_id' } } },
         }),
     ).toThrow('Conflicting notification column')
+    expect(() => notification({ types: { legacy: {} } })).toThrow('Invalid notification type: legacy')
+})
+
+it('passes null and undefined through root optional fields with transforms without invoking them', async () => {
+    const numInput = vi.fn<(value: unknown) => number>((value) => Number(value))
+    const numOutput = vi.fn<(value: unknown) => string>((value) => String(value))
+    const jsonInput = vi.fn<(value: unknown) => Record<string, unknown>>((value) => ({ wrapped: value }))
+    const jsonOutput = vi.fn<(value: unknown) => string>((value) => String(value))
+    const app = await setup({
+        fields: {
+            amount: {
+                type: 'number',
+                required: false,
+                validate: z.string(),
+                transform: { input: numInput, output: numOutput },
+            },
+            payload: {
+                type: 'json',
+                required: false,
+                transform: { input: jsonInput, output: jsonOutput },
+            },
+        },
+    })
+    cleanups.push(app.close)
+    const user = await app.user()
+    const sentNull = await app.auth.api.sendNotification({
+        body: {
+            recipients: [user.id],
+            idempotencyKey: 'shared-opt-null',
+            notification: { type: 'event', amount: null, payload: null },
+        },
+    })
+    expect(sentNull.results[0]).toMatchObject({
+        status: 'created',
+        notification: { amount: null, payload: null },
+    })
+    const sentOmitted = await app.auth.api.sendNotification({
+        body: {
+            recipients: [user.id],
+            idempotencyKey: 'shared-opt-omit',
+            notification: { type: 'event' },
+        },
+    })
+    expect(sentOmitted.results[0]).toMatchObject({
+        status: 'created',
+        notification: { amount: null, payload: null },
+    })
+    expect(numInput).not.toHaveBeenCalled()
+    expect(numOutput).not.toHaveBeenCalled()
+    expect(jsonInput).not.toHaveBeenCalled()
+    expect(jsonOutput).not.toHaveBeenCalled()
+
+    const listed = await app.auth.api.listNotifications({ headers: user.headers, query: {} })
+    expect(listed.notifications).toHaveLength(2)
+    expect(listed.notifications.every((row) => row.amount === null && row.payload === null)).toBe(true)
+    expect(numOutput).not.toHaveBeenCalled()
+    expect(jsonOutput).not.toHaveBeenCalled()
 })

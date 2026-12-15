@@ -250,17 +250,20 @@ export async function send<TContext, F extends NotificationFields, K extends Not
             })
         if (hasPreWriteRelatedError) throw preWriteRelatedError
         const accounts =
-            options.recipient?.accounts === false ? [] : (accountsByUserId.get(userId) ?? []).map((row) => ({ ...row }))
+            options.recipient?.accounts === false ? [] : structuredClone(accountsByUserId.get(userId) ?? [])
         const sessions =
             options.recipient?.sessions === false
                 ? []
                 : ctx.options.secondaryStorage
-                  ? (await ctx.internalAdapter.listSessions(userId, { onlyActiveSessions: true })).map((row) =>
-                        pick(row, sessionFields),
+                  ? structuredClone(
+                        (await ctx.internalAdapter.listSessions(userId, { onlyActiveSessions: true })).map((row) =>
+                            pick(row, sessionFields),
+                        ),
                     )
-                  : (sessionsByUserId.get(userId) ?? []).map((row) => ({ ...row }))
-        const data: RecipientData = { user: { ...user }, accounts, sessions }
-        return { ...data, context: await options.loadContext?.(data) }
+                  : structuredClone(sessionsByUserId.get(userId) ?? [])
+        const data: RecipientData = { user: structuredClone(user), accounts, sessions }
+        const loadedContext = options.loadContext ? await options.loadContext(structuredClone(data)) : undefined
+        return { ...data, context: loadedContext }
     }
 
     const deferAfterHooks = !hasPreWriteCallbacks && hasAfterHook
@@ -422,7 +425,7 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
         throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_USER_NOT_FOUND', message: 'Recipient does not exist' })
     if (options.loadContext) await getRecipient()
     if (input.filter) {
-        const matches = await input.filter(await getRecipient())
+        const matches = await input.filter(structuredClone(await getRecipient()))
         if (typeof matches !== 'boolean')
             throw new APIError('BAD_REQUEST', {
                 code: 'NOTIFICATION_INVALID_FILTER_RESULT',

@@ -69,7 +69,9 @@ type ExtractNotificationPlugin<TSource> = TSource extends { id: 'notification' }
       ? ServerPlugin
       : TSource extends { options: { plugins?: readonly (infer P)[] | undefined } }
         ? Extract<P, { id: 'notification' }>
-        : never
+        : TSource extends { notification: { $InferServerPlugin?: infer ServerPlugin } }
+          ? Extract<NonNullable<ServerPlugin>, { id: 'notification' }>
+          : never
 
 export type InferNotification<TSource> = [ExtractNotificationPlugin<TSource>] extends [never]
     ? TSource extends {
@@ -164,9 +166,7 @@ export function matchNotification<
 >(
     notification: string extends (Extract<T, { schemaStatus: 'current' }> & { type: string })['type'] ? T : never,
     handlers: {
-        [P in K]: (
-            item: P extends 'legacy' ? Extract<T, { schemaStatus: 'legacy' }> : Extract<T, { schemaStatus: 'current' }>,
-        ) => R
+        [P in K]: (item: P extends 'legacy' ? Extract<T, { schemaStatus: 'legacy' }> : CurrentByType<T, P>) => R
     } & {
         legacy: (item: Extract<T, { schemaStatus: 'legacy' }>) => R
     },

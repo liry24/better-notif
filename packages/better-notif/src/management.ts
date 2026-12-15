@@ -186,6 +186,10 @@ export async function mutateNotifications<TContext, F extends NotificationFields
                 hooks: result.hooks,
             })
         } catch (error) {
+            if (error instanceof APIError && error.body?.code === 'NOTIFICATION_NOT_FOUND') {
+                results.push({ id, status: 'not_found' })
+                continue
+            }
             const known = error instanceof APIError && error.body?.code?.startsWith('NOTIFICATION_')
             if (!known) ctx.logger.error('Notification batch item failed', { id })
             results.push({

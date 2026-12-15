@@ -82,6 +82,7 @@ interface NotificationClientPlugin<A extends AuthConstraint> {
         store: ClientStore,
     ) => {
         notification: {
+            readonly $InferServerPlugin?: ServerPlugin<A> | undefined
             refetch: (nextQuery?: NotificationListQuery<NotificationFieldsOf<FieldsOf<A>, KindsOf<A>>>) => Promise<void>
             createQuery: (
                 query?: NotificationListQuery<NotificationFieldsOf<FieldsOf<A>, KindsOf<A>>>,

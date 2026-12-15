@@ -2,6 +2,7 @@ import type { StandardSchemaV1 } from '@standard-schema/spec'
 import * as z from 'zod'
 
 export interface NotificationAction {
+    id?: string | undefined
     label: string
     href: string
 }
@@ -16,7 +17,14 @@ export function isSafeNotificationHref(value: string): boolean {
     if (!value.length || value.length > 2048 || value !== value.trim()) return false
     for (let i = 0; i < value.length; i++) {
         const code = value.charCodeAt(i)
-        if (code <= 0x1f || code === 0x7f || code === 0x5c) return false
+        if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x5c) return false
+        if (code >= 0xd800 && code <= 0xdbff) {
+            const next = value.charCodeAt(i + 1)
+            if (!(next >= 0xdc00 && next <= 0xdfff)) return false
+            i++
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+            return false
+        }
     }
     if (value.startsWith('/')) {
         if (value.startsWith('//')) return false
@@ -72,11 +80,38 @@ export function inboxActionField(maxItems = 5) {
     const actionValidate: StandardSchemaV1<NotificationAction[], NotificationAction[]> = z
         .array(
             z.strictObject({
+                id: z.string().trim().min(1).max(64).optional(),
                 label: z.string().trim().min(1).max(80),
                 href: zodSafeHrefSchema,
             }),
         )
         .max(maxItems)
+        .superRefine((actions, ctx) => {
+            const seenIds = new Set<string>()
+            const seenPairs = new Set<string>()
+            for (const [index, action] of actions.entries()) {
+                if (action.id !== undefined) {
+                    if (seenIds.has(action.id)) {
+                        ctx.addIssue({
+                            code: 'custom',
+                            path: [index, 'id'],
+                            message: 'Duplicate notification action id',
+                        })
+                    }
+                    seenIds.add(action.id)
+                } else {
+                    const pair = JSON.stringify([action.label, action.href])
+                    if (seenPairs.has(pair)) {
+                        ctx.addIssue({
+                            code: 'custom',
+                            path: [index],
+                            message: 'Duplicate notification action',
+                        })
+                    }
+                    seenPairs.add(pair)
+                }
+            }
+        })
     return {
         actions: {
             type: 'json',
