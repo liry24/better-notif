@@ -122,6 +122,7 @@ it('installs and exercises the actual tarball in an isolated consumer', async ()
                     target: 'ES2022',
                     types: ['node'],
                     strict: true,
+                    exactOptionalPropertyTypes: true,
                     skipLibCheck: true,
                     noEmit: true,
                     allowImportingTsExtensions: true,
@@ -137,8 +138,9 @@ import { betterAuth } from 'better-auth'
 import { createAuthClient } from 'better-auth/client'
 import { getMigrations } from 'better-auth/db/migration'
 import { testUtils } from 'better-auth/plugins'
-import { notification, type NotificationFields, type NotificationTypes } from 'better-notif'
-import { notificationClient } from 'better-notif/client'
+import { allowAllScope, drainSendNotification, isCurrentNotification, iterateSendNotification, matchNotification, notification, notificationDateHeader, scopeIn, type CurrentNotification, type InferCurrentNotification, type InferLegacyNotification, type InferNotification, type InferNotificationInput, type LegacyNotification, type NotificationAfterHook, type NotificationFieldFilters, type NotificationFields, type NotificationFilter, type NotificationListQuery, type NotificationTypes, type UserNotificationQuery } from 'better-notif'
+import { isCurrentNotification as clientIsCurrentNotification, matchNotification as clientMatchNotification, notificationClient, notificationDateHeader as clientDateHeader, type CurrentNotification as ClientCurrentNotification, type InferNotification as ClientInferNotification, type LegacyNotification as ClientLegacyNotification } from 'better-notif/client'
+import { inboxActionField, inboxFields, isSafeNotificationHref, safeHrefSchema, type NotificationAction } from 'better-notif/presets'
 import * as z from 'zod'
 import * as v from 'valibot'
 export type IsAny<T> = 0 extends 1 & T ? true : false
@@ -159,17 +161,20 @@ assertType<Concrete<ReturnType<GenericClientPlugin['getActions']>>>(true)
 assertType<Concrete<ReturnType<ReturnType<GenericClientPlugin['getActions']>['notification']['createQuery']>>>(true)
 const requestedNode = process.env.NOTIFICATION_NODE_VERSION
 if (requestedNode) assert(requestedNode.includes('.') ? process.versions.node === requestedNode : process.versions.node.startsWith(requestedNode + '.'))
-const additionalFields = {
+export const additionalFields = {
   nativeAmount: { type: 'number', required: false, validate: z.string(), transform: { input: (value: unknown) => value === null ? null : Number(value) } },
   summary: { type: 'string', required: false, validator: { output: z.string().transform((value) => value.length) } },
+  note: { type: 'string', required: false, validate: z.string().trim().min(1) },
   label: { type: 'string', required: false },
   metadata: { type: 'json', required: false, validator: { input: z.object({ values: z.array(z.string()) }) } },
   timestamps: { type: 'string[]', required: false },
   dueAt: { type: 'date', required: false },
   displayDate: { type: 'date', required: false, validator: { output: z.date().transform((date) => date.toISOString()) } },
   computedDate: { type: 'string', required: false, validator: { output: v.pipe(v.string(), v.transform((value) => new Date(value))) } },
+  ...inboxFields(),
+  ...inboxActionField(),
 } as const
-const types = { invoice: { fields: { amount: { type: 'number', validate: z.string().transform(Number) } } }, post: { fields: { slug: { type: 'string', validate: v.pipe(v.string(), v.trim()) } } } } as const
+export const types = { invoice: { fields: { amount: { type: 'number', validate: z.string().transform(Number) } } }, post: { fields: { slug: { type: 'string', validate: v.pipe(v.string(), v.trim()) } } } } as const
 const database = new DatabaseSync(':memory:')
 export const auth = betterAuth({ database, baseURL: 'http://localhost:3000', secret: 'packed-consumer-secret-more-than-thirty-two-characters', emailAndPassword: { enabled: true }, advanced: { disableOriginCheck: false, disableCSRFCheck: false }, plugins: [notification({ fields: additionalFields, types, list: { filters: ['amount', 'slug'] }, loadContext: () => ({ scope: 'example' }), access: { create: ({ changes, record }) => { assertType<Concrete<typeof record>>(true); assertType<Concrete<typeof changes>>(true); if (changes.type === 'invoice') assertType<Equal<typeof changes.amount, number>>(true); return true }, list: () => ({ where: [] }) }, hooks: { create: { before: ({ changes, record, previous }) => { assertType<Concrete<typeof changes>>(true); assertType<Concrete<typeof record>>(true); assertType<Equal<typeof previous, null>>(true); assertType<Equal<typeof changes.summary, string | null>>(true); assertType<Equal<typeof changes.nativeAmount, string | null>>(true); if (changes.type === 'invoice') assertType<Equal<typeof changes.amount, number>>(true) }, after: ({ record: item, recipient }) => { assertType<Concrete<typeof item>>(true); assertType<Concrete<typeof recipient>>(true); assertType<Equal<typeof recipient.context, { scope: string } | undefined>>(true); if (item.schemaStatus === 'current' && item.type === 'invoice') { assertType<Equal<typeof item.amount, number>>(true); assertType<Equal<typeof item.summary, number | null>>(true); assertType<Equal<typeof item.nativeAmount, number | null>>(true); const amount: number = item.amount; assert.equal(amount, 42) } } } } })], logger: { disabled: true } })
 assertType<Concrete<typeof auth.api.sendNotification>>(true)
@@ -183,7 +188,7 @@ const signup = await registered.json() as { user: { id: string } }
 const iso = '2026-01-01T00:00:00.000Z'
 const precise = '2026-01-01T00:00:00.123456Z'
 const strings = [iso, precise, '2026-01-01T09:00:00+09:00']
-const body = { recipients: [signup.user.id], notification: { type: 'invoice' as const, title: iso, amount: '42', nativeAmount: '7', label: precise, metadata: { values: strings }, timestamps: strings, dueAt: new Date(iso), displayDate: new Date(iso), computedDate: iso, actions: [{ id: iso, label: precise, href: '/example' }] }, idempotencyKey: 'packed' }
+const body = { recipients: [signup.user.id], notification: { type: 'invoice' as const, amount: '42', nativeAmount: '7', note: null, title: 'Invoice ready', body: null, href: '/invoices/42', label: precise, metadata: { values: strings }, timestamps: strings, dueAt: new Date(iso), displayDate: new Date(iso), computedDate: iso }, idempotencyKey: 'packed' }
 assert.equal((await auth.api.sendNotification({ body })).results[0]?.status, 'created')
 assert.equal((await auth.api.sendNotification({ body })).results[0]?.status, 'duplicate')
 const cookie = registered.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ')
@@ -208,7 +213,8 @@ assertType<Concrete<typeof packedClient.notification.createQuery>>(true)
 await invoiceView.refetch()
 assert.equal(invoiceView.notifications.get().data?.total, 1)
 const transported = invoiceView.notifications.get().data!.notifications[0]!
-if (transported.schemaStatus === 'current') {
+if (isCurrentNotification(transported)) {
+  assertType<Equal<typeof transported, ClientCurrentNotification<typeof additionalFields, typeof types>>>(true)
   assertType<Equal<typeof transported.label, string | null>>(true)
   assertType<Equal<typeof transported.metadata, { values: string[] } | null>>(true)
   assertType<Equal<typeof transported.timestamps, string[] | null>>(true)
@@ -216,11 +222,11 @@ if (transported.schemaStatus === 'current') {
   assertType<Equal<typeof transported.displayDate, string | null>>(true)
   assertType<Equal<typeof transported.computedDate, Date | null>>(true)
 }
+assert(clientIsCurrentNotification(transported))
 assert.equal(transported.schemaStatus, 'current')
 assert.equal(transported.label, precise)
 assert.deepEqual(transported.metadata, { values: strings })
 assert.deepEqual(transported.timestamps, strings)
-assert.deepEqual(transported.actions, body.notification.actions)
 assert.deepEqual(transported.dueAt, new Date(iso))
 assert.deepEqual(transported.computedDate, new Date(iso))
 assert.equal(transported.displayDate, iso)
@@ -231,12 +237,51 @@ const page = await auth.api.listUserNotifications({ query: { userIds: [signup.us
 const item = page.notifications[0]!
 assertType<Concrete<typeof page>>(true)
 assertType<Concrete<typeof item>>(true)
-if (item.schemaStatus === 'current' && item.type === 'invoice') { assertType<Equal<typeof item.amount, number>>(true); assertType<Equal<typeof item.summary, number | null>>(true); const amount: number = item.amount; assert.equal(amount, 42) }
-if (item.schemaStatus === 'legacy') { assertType<Equal<typeof item.amount, unknown>>(true) }
-await assert.rejects(auth.api.sendNotification({ body: { ...body, idempotencyKey: 'bad', notification: { type: 'post', title: 'Bad', slug: 123 } } } as any))
-const post = await auth.api.sendNotification({ body: { ...body, idempotencyKey: 'post', notification: { type: 'post', title: 'Post', slug: ' hello ' } } })
+if (isCurrentNotification(item)) {
+  assertType<Equal<typeof item, CurrentNotification<typeof additionalFields, typeof types>>>(true)
+  if (item.type === 'invoice') { assertType<Equal<typeof item.amount, number>>(true); assertType<Equal<typeof item.summary, number | null>>(true); const amount: number = item.amount; assert.equal(amount, 42) }
+}
+if (!isCurrentNotification(item)) {
+  assertType<Equal<typeof item, LegacyNotification<typeof additionalFields, typeof types>>>(true)
+  assertType<Equal<typeof item.amount, unknown>>(true)
+}
+await assert.rejects(auth.api.sendNotification({ body: { ...body, idempotencyKey: 'bad', notification: { type: 'post', slug: 123 } } } as any))
+const postNotification = { type: 'post' as const, slug: ' hello ', title: 'Post ready', actions: [{ label: 'Read', href: '/posts/1' }] }
+const post = await auth.api.sendNotification({ body: { ...body, idempotencyKey: 'post', notification: postNotification } })
 assert.equal(post.results[0]?.status, 'created')
-if (post.results[0]?.status === 'created' && post.results[0].notification.schemaStatus === 'current' && post.results[0].notification.type === 'post') assert.equal(post.results[0].notification.slug, 'hello')
+if (post.results[0]?.status === 'created' && isCurrentNotification(post.results[0].notification, 'post')) assert.equal(post.results[0].notification.slug, 'hello')
+assert.equal(notificationDateHeader, 'x-better-notif-date-paths')
+assert.equal(clientDateHeader, 'x-better-notif-date-paths')
+assert.equal(isSafeNotificationHref('/ok'), true)
+assert.equal(isSafeNotificationHref('javascript:alert(1)'), false)
+const res = await safeHrefSchema['~standard'].validate(' /ok ')
+assert(!res.issues && res.value === '/ok')
+assert.deepEqual(allowAllScope, { where: [] })
+assert.deepEqual(scopeIn('type', ['post', 'post']), { where: [{ field: 'type', operator: 'in', value: ['post'] }] })
+assert.equal(scopeIn('type', []), false)
+assertType<Equal<InferNotification<typeof auth>, ReturnType<typeof notification<undefined, typeof additionalFields, typeof types>> extends never ? never : InferNotification<typeof auth>>>(true)
+type AuthNotif = InferNotification<typeof auth>
+type AuthCur = InferCurrentNotification<typeof auth, 'invoice'>
+type AuthLeg = InferLegacyNotification<typeof auth>
+type AuthInput = InferNotificationInput<typeof auth>
+assertType<Equal<AuthCur, Extract<CurrentNotification<typeof additionalFields, typeof types>, { type: 'invoice' }>>>(true)
+assertType<Equal<AuthLeg, LegacyNotification<typeof additionalFields, typeof types>>>(true)
+assertType<Concrete<AuthInput>>(true)
+const exactQuery: NotificationListQuery<typeof additionalFields> = { cursor: undefined, type: undefined, fields: undefined }
+const exactFieldFilters: NotificationFieldFilters<typeof additionalFields> = { label: undefined }
+const exactFilter: NotificationFilter<typeof additionalFields> = { type: undefined, read: undefined, archived: undefined, createdBefore: undefined, fields: undefined }
+const exactUserQuery: UserNotificationQuery<typeof additionalFields> = { userIds: 'all', ids: undefined, cursor: undefined, limit: undefined, filter: undefined }
+const hookUnion: NotificationAfterHook = 'create.after'
+const optOutPlugin = notification({ recipient: { accounts: false, sessions: false }, access: { list: () => allowAllScope } })
+const actionSample: NotificationAction = { label: 'Read', href: '/posts/1' }
+void exactQuery; void exactFieldFilters; void exactFilter; void exactUserQuery; void hookUnion; void optOutPlugin; void actionSample
+assert.equal(matchNotification(item, { invoice: (n) => n.amount, post: (n) => n.slug.length, legacy: () => -1 }), 42)
+assert.equal(clientMatchNotification(transported, { invoice: (n) => n.amount, post: (n) => n.slug.length, legacy: () => -1 }), 42)
+const drain = await drainSendNotification(auth.api.sendNotification, { recipients: [signup.user.id], idempotencyKey: 'post', notification: postNotification })
+assert.equal(drain.counts.duplicate, 1)
+let iterPages = 0
+for await (const iterPage of iterateSendNotification(auth.api.sendNotification, { recipients: [signup.user.id], idempotencyKey: 'post', notification: postNotification })) { iterPages += iterPage.results.length }
+assert.equal(iterPages, 1)
 const removed = await auth.api.deleteUserNotifications({ body: { userIds: [signup.user.id] } })
 assert.equal(removed.results.length, 2)
 assert(removed.results.every((result) => result.status === 'deleted'))
@@ -254,24 +299,28 @@ if (false) {
   assertType<Concrete<typeof configuredAuth.api.sendNotification>>(true)
   assertType<Concrete<Parameters<typeof configuredAuth.api.sendNotification>[0]>>(true)
   // @ts-expect-error Generic configuration factories preserve closed kinds.
-  await configuredAuth.api.sendNotification({ body: { ...body, notification: { type: 'unknown', title: 'Invalid' } } })
+  await configuredAuth.api.sendNotification({ body: { ...body, notification: { type: 'unknown' } } })
   // @ts-expect-error Writes consume schema input, not transformed output.
-  await auth.api.sendNotification({ body: { ...body, notification: { type: 'invoice', title: 'Bad', amount: 42 } } })
+  await auth.api.sendNotification({ body: { ...body, notification: { type: 'invoice', amount: 42 } } })
   // @ts-expect-error Notification kinds are closed when schemas are configured.
-  await auth.api.sendNotification({ body: { ...body, notification: { type: 'unknown', title: 'Bad' } } })
+  await auth.api.sendNotification({ body: { ...body, notification: { type: 'unknown' } } })
 }
 database.close()
 
 const serialDatabase = new DatabaseSync(':memory:')
 let stateHooks = 0
-const serialAuth = betterAuth({ database: serialDatabase, baseURL: 'http://localhost:3000', secret: 'serial-consumer-secret-more-than-thirty-two-characters', advanced: { database: { generateId: 'serial' }, disableOriginCheck: false, disableCSRFCheck: false }, plugins: [notification({ hooks: { setRead: { after: () => { stateHooks++ } }, setArchived: { after: () => { stateHooks++ } } } }), testUtils()], logger: { disabled: true } })
+function fixtureTestUtils() {
+  const plugin = testUtils()
+  return { ...plugin, init(ctx: Parameters<typeof plugin.init>[0]) { const { options, ...rest } = plugin.init(ctx); return { ...rest, ...(options === undefined ? {} : { options }) } } }
+}
+const serialAuth = betterAuth({ database: serialDatabase, baseURL: 'http://localhost:3000', secret: 'serial-consumer-secret-more-than-thirty-two-characters', advanced: { database: { generateId: 'serial' }, disableOriginCheck: false, disableCSRFCheck: false }, plugins: [notification({ hooks: { setRead: { after: () => { stateHooks++ } }, setArchived: { after: () => { stateHooks++ } } } }), fixtureTestUtils()], logger: { disabled: true } })
 await (await getMigrations(serialAuth.options)).runMigrations()
 const serialContext = await serialAuth.$context
 const serialUser = await serialContext.test.saveUser(serialContext.test.createUser())
 const { headers: serialHeaders } = await serialContext.test.login({ userId: serialUser.id })
 serialHeaders.set('origin', 'http://localhost:3000')
 for (let index = 1; index <= 12; index++) {
-  const sent = await serialAuth.api.sendNotification({ body: { recipients: [serialUser.id], idempotencyKey: 'serial-' + index, notification: { type: 'event', title: 'Serial event' } } })
+  const sent = await serialAuth.api.sendNotification({ body: { recipients: [serialUser.id], idempotencyKey: 'serial-' + index, notification: { type: 'event' } } })
   const result = sent.results[0]!
   assert.equal(result.status, 'created')
   if (result.status !== 'created') throw new Error('Expected created serial notification')
@@ -290,10 +339,10 @@ assert.equal(serialCursor, null)
 assert.deepEqual(serialIds, ['10', '2', '12', '11', '9', '8', '7', '6', '5', '4', '3', '1'])
 const read = await serialAuth.api.setUserNotificationsRead({ body: { userIds: [serialUser.id], filter: { read: 'unread' }, read: true } })
 assert.equal(read.results.length, 12)
-assert(read.results.every((result) => result.status === 'updated' && result.hook === 'completed' && result.notification.readAt instanceof Date))
+assert(read.results.every((result) => result.status === 'updated' && result.hooks.status === 'completed' && result.notification.readAt instanceof Date))
 const archived = await serialAuth.api.setUserNotificationsArchived({ body: { userIds: [serialUser.id], filter: { archived: 'unarchived' }, archived: true } })
 assert.equal(archived.results.length, 12)
-assert(archived.results.every((result) => result.status === 'updated' && result.hook === 'completed' && result.notification.archivedAt instanceof Date))
+assert(archived.results.every((result) => result.status === 'updated' && result.hooks.status === 'completed' && result.notification.archivedAt instanceof Date))
 assert.equal(stateHooks, 24)
 serialDatabase.close()
 `,
@@ -301,18 +350,32 @@ serialDatabase.close()
         await writeFile(
             join(directory, 'client.ts'),
             `import { createAuthClient } from 'better-auth/client'
-import { notificationClient } from 'better-notif/client'
-import type { auth, Concrete, Equal } from './consumer.ts'
+import type { notification } from 'better-notif'
+import { isCurrentNotification, matchNotification, notificationClient, notificationDateHeader, type CurrentNotification as ClientCurrentNotification, type InferNotification, type LegacyNotification as ClientLegacyNotification } from 'better-notif/client'
+import type { additionalFields, auth, Concrete, Equal, types } from './consumer.ts'
 function assertType<T extends true>(proof: T) { return proof }
-export const client = createAuthClient({ plugins: [notificationClient<typeof auth>()] })
+export const client = createAuthClient({ plugins: [notificationClient<typeof auth>({ defaultQuery: { limit: 25, read: 'unread' } })] })
+declare const readonlyAuth: { options: { plugins: readonly [ReturnType<typeof notification>] } }
+export const readonlyClient = createAuthClient({ plugins: [notificationClient<typeof readonlyAuth>()] })
 assertType<Concrete<typeof client.notification.list>>(true)
 assertType<Concrete<Parameters<typeof client.notification.list>[0]>>(true)
 assertType<Concrete<typeof client.notification.setRead>>(true)
 assertType<Concrete<ReturnType<typeof client.notification.createQuery>>>(true)
-const view = client.notification.createQuery({ fields: { amount: 42 }, read: 'unread' })
+const view = client.notification.createQuery({ fields: { amount: 42 }, read: 'unread', cursor: undefined, type: undefined })
+const exactClientListQuery = client.notification.list({ query: { cursor: undefined, type: undefined, fields: { amount: undefined } } })
+void exactClientListQuery
+assertType<Equal<InferNotification<typeof client>, ReturnType<typeof notificationClient<typeof auth>> extends never ? never : InferNotification<typeof client>>>(true)
+assertType<Equal<InferNotification<typeof client>, ClientCurrentNotification<typeof additionalFields, typeof types> | ClientLegacyNotification<typeof additionalFields, typeof types>>>(true)
+void notificationDateHeader; void matchNotification
 const queryItem = view.notifications.get().data?.notifications[0]
 assertType<Concrete<typeof queryItem>>(true)
-if (queryItem?.schemaStatus === 'current' && queryItem.type === 'invoice') { assertType<Equal<typeof queryItem.amount, number>>(true); const amount: number = queryItem.amount; void amount }
+if (queryItem && isCurrentNotification(queryItem)) {
+  assertType<Equal<typeof queryItem, ClientCurrentNotification<typeof additionalFields, typeof types>>>(true)
+  if (queryItem.type === 'invoice') { assertType<Equal<typeof queryItem.amount, number>>(true); const amount: number = queryItem.amount; void amount }
+}
+if (queryItem && !isCurrentNotification(queryItem)) {
+  assertType<Equal<typeof queryItem, ClientLegacyNotification<typeof additionalFields, typeof types>>>(true)
+}
 // @ts-expect-error Filters use native number values rather than validator input strings.
 client.notification.createQuery({ fields: { amount: '42' } })
 // @ts-expect-error Unknown additional fields cannot be queried.
@@ -321,7 +384,7 @@ void client.notification.list({ query: {} }).then(({ data }) => {
   assertType<Concrete<typeof data>>(true)
   const item = data?.notifications[0]
   assertType<Concrete<typeof item>>(true)
-  if (item?.schemaStatus === 'current' && item.type === 'invoice') {
+  if (item && isCurrentNotification(item) && item.type === 'invoice') {
     assertType<Equal<typeof item.amount, number>>(true)
     assertType<Equal<typeof item.summary, number | null>>(true)
     const amount: number = item.amount
@@ -330,11 +393,11 @@ void client.notification.list({ query: {} }).then(({ data }) => {
     void amount; void input
   }
 })
-const hooks = view.unreadCount.get().data?.hook
-assertType<Equal<typeof hooks, 'completed' | 'failed' | 'skipped' | undefined>>(true)
+const hooks = view.unreadCount.get().data?.hooks
+assertType<Equal<typeof hooks, { status: 'completed' | 'failed' | 'skipped'; failed: string[] } | undefined>>(true)
 const state = client.useNotifications.get().data?.notifications[0]
 assertType<Concrete<typeof state>>(true)
-if (state?.schemaStatus === 'current' && state.type === 'post') { assertType<Equal<typeof state.slug, string>>(true); const slug: string = state.slug; void slug }
+if (state && isCurrentNotification(state) && state.type === 'post') { assertType<Equal<typeof state.slug, string>>(true); const slug: string = state.slug; void slug }
 void client.notification.setRead({ id: 'one', read: true }).then((response) => { assertType<Concrete<typeof response>>(true) })
 void client.notification.deleteMany({ ids: ['one'] })
 // @ts-expect-error Trusted target APIs are not client endpoints.
@@ -364,7 +427,7 @@ void client.sendNotification({})
             join(directory, 'auth.ts'),
             `import { betterAuth } from 'better-auth'
 import { notification } from 'better-notif'
-export const auth = betterAuth({ plugins: [notification({ fields: { score: { type: 'number', required: true } }, types: { post: { fields: { postId: { type: 'string' } } } } })] })
+export const auth = betterAuth({ plugins: [notification({ fields: { score: { type: 'number', required: true } }, schema: { fields: { userId: { fieldName: 'user_id' } } }, types: { post: { fields: { postId: { type: 'string' } } } } })] })
 `,
         )
         run(
@@ -385,13 +448,15 @@ export const auth = betterAuth({ plugins: [notification({ fields: { score: { typ
             directory,
         )
         const generated = await readFile(join(directory, 'generated-schema.ts'), 'utf8')
+        expect(generated).toMatch(/userId:\s*text\(["']user_id["']\)/u)
         expect(generated).toMatch(/postId:\s*text\(["']post_id["']\)/u)
         expect(generated).toMatch(/score:\s*(?:integer|real|numeric)\(["']score["']\)\.notNull\(\)/u)
         expect(generated).not.toMatch(/postId:[^\n]*notNull/u)
+        expect(generated).not.toMatch(/\b(?:title|body|actions)\b/u)
         run('bun', ['build', 'client.ts', '--target', 'browser', '--outdir', 'bundle'], directory)
         const bundle = await readFile(join(directory, 'bundle/client.js'), 'utf8')
         expect(bundle).not.toMatch(
-            /createAuthEndpoint|createNotificationModel|Notification hook failed|node:sqlite|node:buffer/u,
+            /createAuthEndpoint|createNotificationModel|Notification hook failed|node:sqlite|node:buffer|isSafeNotificationHref|inboxFields|inboxActionField|iterateSendNotification|drainSendNotification/u,
         )
         const after = createHash('sha256')
             .update(await readFile(tarball))

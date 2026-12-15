@@ -1,5 +1,8 @@
 export const notificationDateHeader = 'x-better-notif-date-paths'
-export const notificationDateLimit = 6144
+export const notificationDateLimit = 8192
+export const notificationDateDepthLimit = 32
+export const notificationDatePathLimit = 512
+export const notificationDateNodeLimit = 100_000
 
 const routes = new Set([
     '/notification/list',
@@ -38,26 +41,56 @@ function isCompatiblePath(target: unknown, path: readonly string[], index = 0): 
 }
 
 export function notificationDatePaths(value: unknown): string[][] {
-    if (isDate(value)) return Number.isFinite(value.getTime()) ? [[]] : []
-    if (!record(value)) return []
-    const children = Object.entries(value).map(([key, child]) => ({ key, paths: notificationDatePaths(child) }))
-    if (!Array.isArray(value)) return children.flatMap(({ key, paths }) => paths.map((path) => [key, ...path]))
-    // A full 100-item page exceeds the header budget without coalescing repeated array paths.
-    // Only merge existing Date/null suffixes; missing batch-result branches are skipped, ISO strings never qualify.
-    const merged = new Map<string, string[]>()
-    for (const { paths } of children) {
-        for (const path of paths) {
-            const identity = JSON.stringify(path)
-            if (merged.has(identity)) continue
-            if (value.every((child: unknown) => isCompatiblePath(child, path))) merged.set(identity, path)
+    const ancestors = new Set<object>()
+    const budget = { count: 0 }
+
+    function visit(node: unknown, depth: number): string[][] {
+        if (depth > notificationDateDepthLimit) throw new RangeError('Notification date metadata exceeds depth limit')
+        budget.count++
+        if (budget.count > notificationDateNodeLimit)
+            throw new RangeError('Notification date metadata exceeds node limit')
+        if (isDate(node)) return Number.isFinite(node.getTime()) ? [[]] : []
+        if (!record(node)) return []
+        if (ancestors.has(node)) throw new RangeError('Notification date metadata contains cyclic reference')
+        ancestors.add(node)
+        try {
+            if (!Array.isArray(node)) {
+                const paths: string[][] = []
+                for (const [key, child] of Object.entries(node)) {
+                    const childPaths = visit(child, depth + 1)
+                    if (childPaths.length > 0 && (key === '*' || !safeKey(key)))
+                        throw new RangeError('Invalid notification date path key')
+                    for (const path of childPaths) paths.push([key, ...path])
+                }
+                return paths
+            }
+            const children = Object.entries(node).map(([key, child]) => ({ key, paths: visit(child, depth + 1) }))
+            // A full 100-item page exceeds the header budget without coalescing repeated array paths.
+            // Only merge existing Date/null suffixes; missing batch-result branches are skipped, ISO strings never qualify.
+            const merged = new Map<string, string[]>()
+            const checked = new Set<string>()
+            for (const { paths } of children) {
+                for (const path of paths) {
+                    const identity = JSON.stringify(path)
+                    if (checked.has(identity)) continue
+                    checked.add(identity)
+                    if (node.every((child: unknown) => isCompatiblePath(child, path))) merged.set(identity, path)
+                }
+            }
+            return [
+                ...[...merged.values()].map((path) => ['*', ...path]),
+                ...children.flatMap(({ key, paths }) =>
+                    paths.filter((path) => !merged.has(JSON.stringify(path))).map((path) => [key, ...path]),
+                ),
+            ]
+        } finally {
+            ancestors.delete(node)
         }
     }
-    return [
-        ...[...merged.values()].map((path) => ['*', ...path]),
-        ...children.flatMap(({ key, paths }) =>
-            paths.filter((path) => !merged.has(JSON.stringify(path))).map((path) => [key, ...path]),
-        ),
-    ]
+
+    const paths = visit(value, 0)
+    if (paths.length > notificationDatePathLimit) throw new RangeError('Notification date metadata exceeds path limit')
+    return paths
 }
 
 export function encodeNotificationDates(value: unknown): string {
@@ -69,23 +102,43 @@ export function encodeNotificationDates(value: unknown): string {
                 .map((character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`)
                 .join(''),
     )
-    if (metadata.length > notificationDateLimit) throw new RangeError('Notification date metadata exceeds 6 KiB')
+    if (metadata.length > notificationDateLimit) throw new RangeError('Notification date metadata exceeds 8 KiB')
     return metadata
 }
 
 export function decodeNotificationDates(header: string | null): string[][] {
-    if (header === null || header.length > notificationDateLimit || /[^\x20-\x7e]/u.test(header))
+    if (header === null || header === '')
+        throw new TypeError(
+            `Missing notification date metadata (${notificationDateHeader}). If calling cross-origin, ensure Access-Control-Expose-Headers includes ${notificationDateHeader}.`,
+        )
+    if (header.length > notificationDateLimit || /[^\x20-\x7e]/u.test(header))
         throw new TypeError('Missing or oversized notification date metadata')
     const metadata: unknown = JSON.parse(header)
-    if (!record(metadata) || metadata.v !== 1 || !Array.isArray(metadata.paths))
+    if (
+        !record(metadata) ||
+        Array.isArray(metadata) ||
+        metadata.v !== 1 ||
+        !Array.isArray(metadata.paths) ||
+        Object.keys(metadata).some((key) => key !== 'v' && key !== 'paths')
+    )
         throw new TypeError('Invalid notification date metadata')
     const paths: unknown[] = metadata.paths
-    if (!paths.every((path): path is string[] => Array.isArray(path) && path.every(safeKey)))
+    if (paths.length > notificationDatePathLimit) throw new TypeError('Invalid notification date metadata')
+    if (
+        !paths.every(
+            (path): path is string[] =>
+                Array.isArray(path) &&
+                path.length > 0 &&
+                path.length <= notificationDateDepthLimit &&
+                path.every(safeKey),
+        )
+    )
         throw new TypeError('Invalid notification date path')
     return paths
 }
 
 export function parseNotificationTransport(text: string, paths: readonly (readonly string[])[]): unknown {
+    if (paths.length > notificationDatePathLimit) throw new TypeError('Invalid notification date path')
     let data: unknown = JSON.parse(text)
     const targets: { parent: Record<string, unknown> | undefined; key: string | undefined; date: Date }[] = []
     const seen = new Set<string>()
@@ -98,7 +151,8 @@ export function parseNotificationTransport(text: string, paths: readonly (readon
     ) {
         const key = path[0]
         if (key !== undefined) {
-            if (key === '*' && record(value) && Array.isArray(value)) {
+            if (key === '*') {
+                if (!record(value) || !Array.isArray(value)) throw new TypeError('Invalid notification date path')
                 for (const [index, child] of value.entries())
                     visit(child, path.slice(1), [...resolved, String(index)], value, true)
                 return
@@ -120,7 +174,8 @@ export function parseNotificationTransport(text: string, paths: readonly (readon
         targets.push({ parent, key: resolved.at(-1), date })
     }
     for (const path of paths) {
-        if (!path.every(safeKey)) throw new TypeError('Invalid notification date path')
+        if (path.length === 0 || path.length > notificationDateDepthLimit || !path.every(safeKey))
+            throw new TypeError('Invalid notification date path')
         const count = targets.length
         visit(data, path, [])
         if (targets.length === count) throw new TypeError('Notification date path has no dates')

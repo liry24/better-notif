@@ -7,13 +7,13 @@ export default defineConfig({
             { from: '../../README.md', to: '.' },
             { from: '../../LICENSE', to: '.' },
         ],
-        // better-call is a direct dependency because generated endpoint declarations import it.
+        // better-call is a peer dependency because generated endpoint declarations import it alongside better-auth.
         deps: {
             dts: { neverBundle: true },
             neverBundle: true,
         },
         dts: { sourcemap: false },
-        entry: { index: 'src/index.ts', client: 'src/client.ts' },
+        entry: { index: 'src/index.ts', client: 'src/client.ts', presets: 'src/presets.ts' },
         exports: false,
         format: ['esm'],
         platform: 'neutral',

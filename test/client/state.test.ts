@@ -21,21 +21,31 @@ afterEach(() => {
     vi.unstubAllGlobals()
 })
 
-async function clientFixture() {
+async function clientFixture(options?: {
+    authenticated?: boolean
+    sessionDelayMs?: number
+    pluginOptions?: Parameters<typeof notificationClient>[0]
+}) {
     const app = await setup()
     cleanups.push(app.close)
     const user = await app.user()
-    let cookie = user.headers.get('cookie')!
+    let cookie = options?.authenticated === false ? '' : user.headers.get('cookie')!
     let holdNextList = false
     let failNextList = false
     const requests: { path: string; type: string | null }[] = []
+    const allRequests: string[] = []
     const started = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const fetchImpl: typeof fetch = async (input, init) => {
         const request = new Request(input, init)
         request.headers.set('origin', 'http://localhost:3000')
-        request.headers.set('cookie', cookie)
+        if (cookie) request.headers.set('cookie', cookie)
+        else request.headers.delete('cookie')
         const path = new URL(request.url).pathname
+        allRequests.push(path)
+        if (path.endsWith('/get-session') && options?.sessionDelayMs) {
+            await new Promise((resolve) => setTimeout(resolve, options.sessionDelayMs))
+        }
         if (path.startsWith('/api/auth/notification/'))
             requests.push({ path, type: new URL(request.url).searchParams.get('type') })
         if (failNextList && path.endsWith('/notification/list')) {
@@ -49,6 +59,13 @@ async function clientFixture() {
         if (shouldHold) holdNextList = false
         const response = await app.auth.handler(request)
         if (path.endsWith('/sign-out') && response.ok) cookie = ''
+        if ((path.endsWith('/sign-in/email') || path.endsWith('/sign-up/email')) && response.ok) {
+            const nextCookie = response.headers
+                .getSetCookie()
+                .map((value) => value.split(';')[0])
+                .join('; ')
+            if (nextCookie) cookie = nextCookie
+        }
         if (shouldHold) {
             started.resolve()
             await release.promise
@@ -60,7 +77,7 @@ async function clientFixture() {
         fetchOptions: { customFetchImpl: fetchImpl, retry: 0 },
         sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
     }
-    const client = createAuthClient({ ...clientOptions, plugins: [notificationClient()] })
+    const client = createAuthClient({ ...clientOptions, plugins: [notificationClient(options?.pluginOptions)] })
     const list = client.$store.atoms.notifications as AuthQueryAtom<NotificationList>
     const count = client.$store.atoms.unreadNotificationCount as AuthQueryAtom<{ count: number }>
     return {
@@ -71,6 +88,7 @@ async function clientFixture() {
         list,
         count,
         requests,
+        allRequests,
         hold: () => {
             holdNextList = true
             return { started: started.promise, release: () => release.resolve() }
@@ -85,8 +103,8 @@ async function clientFixture() {
     }
 }
 
-it('shares list/count state, refreshes after mutations, exposes errors, and clears on sign-out', async () => {
-    const { app, user, client, list, count, fail } = await clientFixture()
+it('shares list/count state, refreshes after mutations, exposes errors, and clears on sign-out without 401 requests', async () => {
+    const { app, user, client, list, count, requests, fail, switchTo } = await clientFixture()
     await app.auth.api.sendNotification({
         body: { recipients: [user.id], idempotencyKey: 'client', notification: content },
     })
@@ -110,11 +128,20 @@ it('shares list/count state, refreshes after mutations, exposes errors, and clea
     expect(list.get().data?.notifications).toHaveLength(1)
     await client.notification.refetch()
     expect(list.get().error).toBeNull()
+    const requestsBeforeSignOut = requests.length
     await client.signOut()
-    // Better Auth dispatches session signals on a short deferred timer.
-    await vi.waitFor(() => expect(list.get().data).toBeNull())
-    await vi.waitFor(() => expect(count.get().data).toBeNull())
-    await vi.waitFor(() => expect(list.get().error?.status).toBe(401))
+    await vi.waitFor(() =>
+        expect(list.get()).toMatchObject({ data: null, error: null, isPending: false, isRefetching: false }),
+    )
+    await vi.waitFor(() =>
+        expect(count.get()).toMatchObject({ data: null, error: null, isPending: false, isRefetching: false }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(requests).toHaveLength(requestsBeforeSignOut)
+    const relogged = await app.ctx.test.login({ userId: user.id })
+    switchTo(relogged.headers)
+    await vi.waitFor(() => expect(count.get().data?.count).toBe(0))
+    await vi.waitFor(() => expect(list.get().data?.notifications).toHaveLength(0))
 })
 
 it('refreshes shared state after batch updates and deletion', async () => {
@@ -139,7 +166,10 @@ it('refreshes shared state after batch updates and deletion', async () => {
     await vi.waitFor(() => expect(count.get().data?.count).toBe(0))
     await client.notification.refetch({ archived: 'all' })
     expect(list.get().data?.notifications).toHaveLength(2)
-    expect((await client.notification.delete({ id: ids[0]! })).data).toEqual({ deleted: true, hook: 'skipped' })
+    expect((await client.notification.delete({ id: ids[0]! })).data).toEqual({
+        deleted: true,
+        hooks: { status: 'skipped', failed: [] },
+    })
     await vi.waitFor(() => expect(list.get().data?.notifications).toHaveLength(1))
     expect((await client.notification.deleteMany({ ids })).error).toBeNull()
     await vi.waitFor(() => expect(list.get().data?.notifications).toHaveLength(0))
@@ -152,7 +182,7 @@ it('does not let a response from the previous user repopulate shared state', asy
         body: {
             recipients: [user.id],
             idempotencyKey: 'first',
-            notification: { ...content, title: 'First user' },
+            notification: { type: 'first' },
         },
     })
     expect(firstSent.results[0]?.status).toBe('created')
@@ -160,25 +190,25 @@ it('does not let a response from the previous user repopulate shared state', asy
         body: {
             recipients: [second.id],
             idempotencyKey: 'second',
-            notification: { ...content, title: 'Second user' },
+            notification: { type: 'second' },
         },
     })
     expect(secondSent.results[0]?.status).toBe('created')
     cleanups.push(list.subscribe(() => {}))
     // Server-side arrivals need an explicit refresh if the client already fetched its first page.
     await client.notification.refetch()
-    await vi.waitFor(() => expect(list.get()).toMatchObject({ data: { notifications: [{ title: 'First user' }] } }))
+    await vi.waitFor(() => expect(list.get()).toMatchObject({ data: { notifications: [{ type: 'first' }] } }))
     const pending = hold()
     const oldRequest = client.notification.refetch()
     await pending.started
     switchTo(second.headers)
     expect(list.get().data).toBeNull()
-    await vi.waitFor(() => expect(list.get().data?.notifications[0]?.title).toBe('Second user'))
+    await vi.waitFor(() => expect(list.get().data?.notifications[0]?.type).toBe('second'))
     pending.release()
     await oldRequest
-    expect(list.get().data?.notifications[0]?.title).toBe('Second user')
+    expect(list.get().data?.notifications[0]?.type).toBe('second')
     await client.updateUser({ name: 'Second user updated' })
-    await vi.waitFor(() => expect(list.get().data?.notifications[0]?.title).toBe('Second user'))
+    await vi.waitFor(() => expect(list.get().data?.notifications[0]?.type).toBe('second'))
 })
 
 it('integrates with Vue reactive scopes and React SSR without fetching during SSR', async () => {
@@ -211,16 +241,16 @@ it('integrates with Vue reactive scopes and React SSR without fetching during SS
 it('keeps query-keyed views independent across pages, mutations, session changes and disposal', async () => {
     const { app, user, client, requests, hold, switchTo } = await clientFixture()
     const replacement = await app.user()
-    for (const [owner, type, title, key] of [
-        [user.id, 'alpha', 'Alpha one', 'a1'],
-        [user.id, 'alpha', 'Alpha two', 'a2'],
-        [user.id, 'alpha', 'Alpha three', 'a3'],
-        [user.id, 'beta', 'Beta', 'b'],
-        [replacement.id, 'alpha', 'Next alpha', 'next-a'],
-        [replacement.id, 'beta', 'Next beta', 'next-b'],
+    for (const [owner, type, key] of [
+        [user.id, 'alpha', 'a1'],
+        [user.id, 'alpha', 'a2'],
+        [user.id, 'alpha', 'a3'],
+        [user.id, 'beta', 'b'],
+        [replacement.id, 'alpha', 'next-a'],
+        [replacement.id, 'beta', 'next-b'],
     ] as const)
         await app.auth.api.sendNotification({
-            body: { recipients: [owner], idempotencyKey: key, notification: { type, title } },
+            body: { recipients: [owner], idempotencyKey: key, notification: { type } },
         })
     const alpha = client.notification.createQuery({ type: 'alpha', limit: 1 })
     const beta = client.notification.createQuery({ type: 'beta', read: 'unread' })
@@ -236,13 +266,13 @@ it('keeps query-keyed views independent across pages, mutations, session changes
     )
     await Promise.all([alpha.refetch(), beta.refetch()])
     await vi.waitFor(() => expect(alpha.notifications.get().data?.total).toBe(3))
-    expect(beta.notifications.get().data?.notifications[0]?.title).toBe('Beta')
+    expect(beta.notifications.get().data?.notifications[0]?.userId).toBe(user.id)
     expect(alpha.unreadCount.get().data?.count).toBe(3)
     const firstId = alpha.notifications.get().data!.notifications[0]!.id
     await alpha.nextPage()
     const secondId = alpha.notifications.get().data!.notifications[0]!.id
     expect(secondId).not.toBe(firstId)
-    expect(beta.notifications.get().data?.notifications[0]?.title).toBe('Beta')
+    expect(beta.notifications.get().data?.notifications[0]?.userId).toBe(user.id)
     const betaId = beta.notifications.get().data!.notifications[0]!.id
     await client.notification.setRead({ id: betaId, read: true })
     await vi.waitFor(() => expect(beta.notifications.get().data?.notifications).toEqual([]))
@@ -259,11 +289,11 @@ it('keeps query-keyed views independent across pages, mutations, session changes
     switchTo(replacement.headers)
     expect(alpha.notifications.get().data).toBeNull()
     expect(beta.notifications.get().data).toBeNull()
-    await vi.waitFor(() => expect(alpha.notifications.get().data?.notifications[0]?.title).toBe('Next alpha'))
-    await vi.waitFor(() => expect(beta.notifications.get().data?.notifications[0]?.title).toBe('Next beta'))
+    await vi.waitFor(() => expect(alpha.notifications.get().data?.notifications[0]?.userId).toBe(replacement.id))
+    await vi.waitFor(() => expect(beta.notifications.get().data?.notifications[0]?.userId).toBe(replacement.id))
     pending.release()
     await oldResponse
-    expect(alpha.notifications.get().data?.notifications[0]?.title).toBe('Next alpha')
+    expect(alpha.notifications.get().data?.notifications[0]?.userId).toBe(replacement.id)
     alpha.dispose()
     const requestsBefore = requests.filter((request) => request.type === 'alpha').length
     await client.notification.setRead({ id: beta.notifications.get().data!.notifications[0]!.id, read: true })
@@ -286,4 +316,142 @@ it('does not fetch query instances during SSR subscriptions', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
     stop()
     view.dispose()
+})
+
+it('fires zero notification requests on unauthenticated mount and settles with isPending false', async () => {
+    const { client, clientOptions, list, count, requests, allRequests } = await clientFixture({
+        authenticated: false,
+        sessionDelayMs: 25,
+    })
+    const queryView = client.notification.createQuery({ read: 'unread' })
+    const vue = createVueClient({ ...clientOptions, plugins: [notificationClient()] })
+    const scope = effectScope()
+    const vueNotifications = scope.run(() => vue.useNotifications())!
+    const vueUnreadCount = scope.run(() => vue.useUnreadNotificationCount())!
+    cleanups.push(
+        () => scope.stop(),
+        () => queryView.dispose(),
+        list.subscribe(() => {}),
+        count.subscribe(() => {}),
+        queryView.notifications.subscribe(() => {}),
+    )
+    await vi.waitFor(() => {
+        expect(list.get().isPending).toBe(false)
+        expect(count.get().isPending).toBe(false)
+        expect(queryView.notifications.get().isPending).toBe(false)
+        expect(vueNotifications.value.isPending).toBe(false)
+        expect(vueUnreadCount.value.isPending).toBe(false)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(requests).toEqual([])
+    expect(allRequests.some((path) => path.includes('/notification/'))).toBe(false)
+    expect(list.get()).toMatchObject({ data: null, error: null, isPending: false, isRefetching: false })
+    expect(count.get()).toMatchObject({ data: null, error: null, isPending: false, isRefetching: false })
+    expect(queryView.notifications.get()).toMatchObject({
+        data: null,
+        error: null,
+        isPending: false,
+        isRefetching: false,
+    })
+    const lateView = client.notification.createQuery({ archived: 'all' })
+    cleanups.push(() => lateView.dispose())
+    expect(lateView.notifications.get()).toMatchObject({
+        data: null,
+        error: null,
+        isPending: false,
+        isRefetching: false,
+    })
+    cleanups.push(lateView.notifications.subscribe(() => {}))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(requests).toEqual([])
+    expect(lateView.notifications.get()).toMatchObject({
+        data: null,
+        error: null,
+        isPending: false,
+        isRefetching: false,
+    })
+})
+
+it('waits for pending session resolution before fetching on authenticated mount and applies defaultQuery', async () => {
+    const { app, user, client, list, count, requests, allRequests, switchTo } = await clientFixture({
+        sessionDelayMs: 25,
+        pluginOptions: { defaultQuery: { limit: 1, read: 'unread' } },
+    })
+    const first = (
+        await app.auth.api.sendNotification({
+            body: { recipients: [user.id], idempotencyKey: 'dq-1', notification: content },
+        })
+    ).results[0]!
+    const second = (
+        await app.auth.api.sendNotification({
+            body: { recipients: [user.id], idempotencyKey: 'dq-2', notification: content },
+        })
+    ).results[0]!
+    const third = (
+        await app.auth.api.sendNotification({
+            body: { recipients: [user.id], idempotencyKey: 'dq-3', notification: content },
+        })
+    ).results[0]!
+    if (first.status !== 'created' || second.status !== 'created' || third.status !== 'created')
+        throw new Error('Expected created')
+    await app.auth.api.setNotificationRead({ headers: user.headers, body: { id: third.notification.id, read: true } })
+    cleanups.push(
+        list.subscribe(() => {}),
+        count.subscribe(() => {}),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(requests).toEqual([])
+    await vi.waitFor(() => expect(list.get().data?.notifications).toHaveLength(1))
+    await vi.waitFor(() => expect(count.get().data?.count).toBe(2))
+    expect(list.get().data?.total).toBe(2)
+    expect(list.get().data?.notifications[0]?.readAt).toBeNull()
+    const firstGetSessionIndex = allRequests.findIndex((path) => path.endsWith('/get-session'))
+    const firstNotificationIndex = allRequests.findIndex((path) => path.includes('/notification/'))
+    expect(firstGetSessionIndex).toBeGreaterThanOrEqual(0)
+    expect(firstNotificationIndex).toBeGreaterThan(firstGetSessionIndex)
+
+    await client.notification.refetch({ read: 'read' })
+    expect(list.get().data?.total).toBe(1)
+    expect(list.get().data?.notifications[0]?.id).toBe(third.notification.id)
+
+    await client.signOut()
+    await vi.waitFor(() => expect(list.get()).toMatchObject({ data: null, error: null, isPending: false }))
+    const relogged = await app.ctx.test.login({ userId: user.id })
+    switchTo(relogged.headers)
+    await vi.waitFor(() => expect(list.get().data?.total).toBe(2))
+    expect(list.get().data?.notifications).toHaveLength(1)
+})
+
+it('resumes fetching automatically when signing in after an unauthenticated mount and sign-out', async () => {
+    const { app, client, list, count, requests } = await clientFixture({ authenticated: false })
+    const registered = await app.signUp('signin-flow')
+    await app.auth.api.sendNotification({
+        body: { recipients: [registered.id], idempotencyKey: 'signin-1', notification: content },
+    })
+    cleanups.push(
+        list.subscribe(() => {}),
+        count.subscribe(() => {}),
+    )
+    await vi.waitFor(() => {
+        expect(list.get().isPending).toBe(false)
+        expect(count.get().isPending).toBe(false)
+    })
+    expect(requests).toEqual([])
+    const signedIn = await client.signIn.email({
+        email: 'signin-flow@example.com',
+        password: 'a-long-test-password',
+    })
+    expect(signedIn.error).toBeNull()
+    await vi.waitFor(() => expect(list.get().data?.notifications).toHaveLength(1))
+    await vi.waitFor(() => expect(count.get().data?.count).toBe(1))
+    const countBeforeSignOut = requests.length
+    await client.signOut()
+    await vi.waitFor(() =>
+        expect(list.get()).toMatchObject({ data: null, error: null, isPending: false, isRefetching: false }),
+    )
+    await vi.waitFor(() =>
+        expect(count.get()).toMatchObject({ data: null, error: null, isPending: false, isRefetching: false }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(requests).toHaveLength(countBeforeSignOut)
 })

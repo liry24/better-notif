@@ -101,7 +101,7 @@ it('filters before paging, counts the complete result, and traverses timestamp t
     const fields = { topic: 'alpha' }
     expect(await app.auth.api.getUnreadNotificationCount({ headers: owner.headers, query: { fields } })).toEqual({
         count: 7,
-        hook: 'skipped',
+        hooks: { status: 'skipped', failed: [] },
     })
     const url = '/notification/list?read=unread&limit=2&fields=' + encodeURIComponent(JSON.stringify(fields))
     const first = await (await app.request(url, owner.headers)).json()
@@ -128,7 +128,7 @@ it('filters before paging, counts the complete result, and traverses timestamp t
     expect(changed.results).toHaveLength(6)
     expect(await app.auth.api.getUnreadNotificationCount({ headers: owner.headers, query: { fields } })).toEqual({
         count: 0,
-        hook: 'skipped',
+        hooks: { status: 'skipped', failed: [] },
     })
     expect(
         await app.auth.api.getUserUnreadNotificationCount({
@@ -137,7 +137,7 @@ it('filters before paging, counts the complete result, and traverses timestamp t
     ).toEqual({ count: 30 })
     expect(await app.auth.api.getUnreadNotificationCount({ headers: foreign.headers, query: { fields } })).toEqual({
         count: 1,
-        hook: 'skipped',
+        hooks: { status: 'skipped', failed: [] },
     })
 })
 
@@ -191,7 +191,7 @@ it('loads related recipient data only for callbacks, after a successful write fo
     const body = { recipients: [user.id], idempotencyKey: 'hook', notification: content }
     expect((await app.auth.api.sendNotification({ body })).results[0]).toMatchObject({
         status: 'created',
-        hook: 'completed',
+        hooks: { status: 'completed', failed: [] },
     })
     expect(hook.mock.calls[0]![0].recipient.accounts).toHaveLength(1)
     expect(countsAtLookup).toEqual([1, 1])
@@ -203,7 +203,10 @@ it('loads related recipient data only for callbacks, after a successful write fo
         throw new Error('private lookup failure')
     })
     const failedHook = await app.auth.api.sendNotification({ body: { ...body, idempotencyKey: 'lookup-failure' } })
-    expect(failedHook.results[0]).toMatchObject({ status: 'created', hook: 'failed' })
+    expect(failedHook.results[0]).toMatchObject({
+        status: 'created',
+        hooks: { status: 'failed', failed: ['create.after'] },
+    })
     expect(await app.ctx.adapter.count({ model: 'notification' })).toBe(2)
     expect(JSON.stringify(failedHook)).not.toContain('private lookup failure')
 })

@@ -38,7 +38,7 @@ describe('notification plugin against real SQLite', () => {
         const item = send.results[0]!
         expect(item.status).toBe('created')
         if (item.status !== 'created') throw new Error('Expected a notification')
-        expect(item.hook).toBe('completed')
+        expect(item.hooks).toEqual({ status: 'completed', failed: [] })
         expect(item.notification.readAt).toBeNull()
         expect(onNotificationCreated).toHaveBeenCalledTimes(1)
         expect(onNotificationCreated.mock.calls[0]![0].recipient.user.plan).toBe('free')
@@ -46,13 +46,16 @@ describe('notification plugin against real SQLite', () => {
 
         expect(await app.auth.api.getUnreadNotificationCount({ headers: user.headers })).toEqual({
             count: 1,
-            hook: 'skipped',
+            hooks: { status: 'skipped', failed: [] },
         })
         const list = await app.request('/notification/list', user.headers)
         expect(list.headers.get('cache-control')).toContain('no-store')
         const listed = await list.json()
         expect(listed.notifications[0]).not.toHaveProperty('idempotencyKey')
         expect(listed.notifications[0]).not.toHaveProperty('recipient')
+        expect(listed.notifications[0]).not.toHaveProperty('title')
+        expect(listed.notifications[0]).not.toHaveProperty('body')
+        expect(listed.notifications[0]).not.toHaveProperty('actions')
 
         await app.auth.api.setNotificationArchived({
             headers: user.headers,
@@ -60,7 +63,7 @@ describe('notification plugin against real SQLite', () => {
         })
         expect(await app.auth.api.getUnreadNotificationCount({ headers: user.headers })).toEqual({
             count: 0,
-            hook: 'skipped',
+            hooks: { status: 'skipped', failed: [] },
         })
         expect((await app.auth.api.listNotifications({ headers: user.headers, query: {} })).total).toBe(0)
         expect(
@@ -97,7 +100,7 @@ describe('notification plugin against real SQLite', () => {
         expect(onReadStateChanged).toHaveBeenCalledTimes(2)
         expect(await app.auth.api.getUnreadNotificationCount({ headers: user.headers })).toEqual({
             count: 1,
-            hook: 'skipped',
+            hooks: { status: 'skipped', failed: [] },
         })
     })
 
@@ -199,7 +202,7 @@ describe('notification plugin against real SQLite', () => {
         })
         expect(again.results[0]?.status).toBe('duplicate')
         const conflict = await restarted.auth.api.sendNotification({
-            body: { ...body, notification: { ...content, title: 'Different' } },
+            body: { ...body, notification: { ...content, data: { a: 2 } } },
         })
         expect(conflict.results[0]).toMatchObject({
             status: 'failed',
@@ -221,7 +224,7 @@ describe('notification plugin against real SQLite', () => {
         const first = await app.auth.api.sendNotification({ body })
         const item = first.results[0]!
         if (item.status !== 'created') throw new Error('Expected saved notification')
-        expect(item.hook).toBe('failed')
+        expect(item.hooks).toEqual({ status: 'failed', failed: ['create.after'] })
         expect((await app.auth.api.sendNotification({ body })).results[0]?.status).toBe('duplicate')
         expect(failing).toHaveBeenCalledTimes(1)
         const updated = await app.request('/notification/set-read', user.headers, {
@@ -234,7 +237,7 @@ describe('notification plugin against real SQLite', () => {
             headers: user.headers,
             body: { id: item.notification.id, archived: true },
         })
-        expect(archived).toMatchObject({ changed: true, hook: 'failed' })
+        expect(archived).toMatchObject({ changed: true, hooks: { status: 'failed', failed: ['setArchived.after'] } })
         expect(archived.notification.readAt).toBeInstanceOf(Date)
         expect(archived.notification.archivedAt).toBeInstanceOf(Date)
         expect(failing).toHaveBeenCalledTimes(3)
