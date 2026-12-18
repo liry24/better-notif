@@ -162,7 +162,7 @@ it('rejects unknown, private, complex and transformed filter fields and malforme
         { type: 'json' },
         { type: 'string', transform: { input: (value: unknown) => value } },
     ]) {
-        expect(() => notification({ fields: { field }, list: { filters: ['field'] } } as any)).toThrow(
+        expect(() => notification({ fields: { field }, list: { filters: ['field'] } } as never)).toThrow(
             'cannot be filtered',
         )
     }

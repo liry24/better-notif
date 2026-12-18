@@ -11,6 +11,7 @@
 - Use public `testUtils` for ordinary fixtures. Retain real signup coverage where relevant and enable Origin/CSRF checks explicitly in test auth configurations.
 - Isolate consumer installation caches and verify installed files against the archive so concurrent checkouts cannot substitute another package.
 - Run `vp run check` before pushing. `ci-ok` directly requires all blocking jobs and accepts only success.
+- Never use `any` in TypeScript anywhere (`packages/` or `test/`).
 - Preserve SHA-pinned Actions, minimal permissions, CodeQL, and the release gate that tests the exact archive to be published. Let the release workflow manage versions; tags, releases, merges, and publication require authorization.
 - SQLite is the tested database. Do not claim support for other databases or compatibility ranges without corresponding integration and packed-consumer coverage.
 - Markdown is excluded from `vp fmt`; maintain code snippets with two-space indentation.

@@ -43,7 +43,7 @@ it('separates Boolean create access from lifecycle hooks and rechecks duplicates
 })
 
 it('fails closed for missing/invalid policy results and does not interpret lifecycle false as access', async () => {
-    const app = await setup({ access: { create: (() => undefined) as any } })
+    const app = await setup({ access: { create: (() => undefined) as never } })
     cleanups.push(app.close)
     const user = await app.user()
     const body = {
@@ -55,7 +55,7 @@ it('fails closed for missing/invalid policy results and does not interpret lifec
         status: 'failed',
         error: { code: 'NOTIFICATION_ACCESS_DENIED' },
     })
-    const invalid = await setup({ hooks: { create: { before: (() => false) as any } } })
+    const invalid = await setup({ hooks: { create: { before: (() => false) as never } } })
     cleanups.push(invalid.close)
     const other = await invalid.user()
     expect(
@@ -181,7 +181,7 @@ it('applies declarative list access before pagination and counting without escap
 
 it('rejects false, undefined, invalid, and OR list scopes for both HTTP list and count', async () => {
     let scope: unknown = false
-    const app = await setup({ access: { list: (() => scope) as any } })
+    const app = await setup({ access: { list: (() => scope) as never } })
     cleanups.push(app.close)
     const user = await app.user()
     for (scope of [

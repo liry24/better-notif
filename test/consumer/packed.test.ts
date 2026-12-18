@@ -245,7 +245,7 @@ if (!isCurrentNotification(item)) {
   assertType<Equal<typeof item, LegacyNotification<typeof additionalFields, typeof types>>>(true)
   assertType<Equal<typeof item.amount, unknown>>(true)
 }
-await assert.rejects(auth.api.sendNotification({ body: { ...body, idempotencyKey: 'bad', notification: { type: 'post', slug: 123 } } } as any))
+await assert.rejects(auth.api.sendNotification({ body: { ...body, idempotencyKey: 'bad', notification: { type: 'post', slug: 123 } } } as never))
 const postNotification = { type: 'post' as const, slug: ' hello ', title: 'Post ready', actions: [{ label: 'Read', href: '/posts/1' }] }
 const post = await auth.api.sendNotification({ body: { ...body, idempotencyKey: 'post', notification: postNotification } })
 assert.equal(post.results[0]?.status, 'created')

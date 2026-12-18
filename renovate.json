@@ -77,8 +77,15 @@
             "groupName": "Vue and compiler"
         },
         {
-            "description": "Keep Vite+ core, Vite+ and Vitest together",
-            "matchPackageNames": ["vite", "vite-plus", "@voidzero-dev/vite-plus-core", "vitest", "/^@vitest\\//"],
+            "description": "Keep TypeScript, Vite+ core, Vite+ and Vitest together",
+            "matchPackageNames": [
+                "typescript",
+                "vite",
+                "vite-plus",
+                "@voidzero-dev/vite-plus-core",
+                "vitest",
+                "/^@vitest\\//"
+            ],
             "groupName": "Vite and test tooling"
         },
         {

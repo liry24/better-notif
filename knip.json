@@ -3,8 +3,8 @@
     "ignoreExportsUsedInFile": true,
     "workspaces": {
         ".": {
-            "entry": ["*.config.ts", "test/**/*.test.ts", "test/types.ts"],
-            "project": ["*.ts", "test/**/*.ts"]
+            "entry": ["test/**/*.test.ts", "test/types.ts"],
+            "project": ["*.ts", "scripts/**/*.mjs", "test/**/*.{ts,vue}"]
         },
         "packages/better-notif": {
             "entry": ["src/{index,client,presets}.ts!"],

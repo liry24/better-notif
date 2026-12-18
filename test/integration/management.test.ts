@@ -181,7 +181,7 @@ it('keeps server maintenance off HTTP and requires explicit bounded targets', as
         { userIds: 'all', ids: [] },
         { userIds: 'all', filter: { arbitrary: true } },
     ]) {
-        await expect(app.auth.api.deleteUserNotifications({ body: body as any })).rejects.toBeDefined()
+        await expect(app.auth.api.deleteUserNotifications({ body: body as never })).rejects.toBeDefined()
     }
 })
 

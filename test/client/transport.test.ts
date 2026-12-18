@@ -223,7 +223,7 @@ it('preserves declared string/date contracts through native storage and ordinary
                 body: {
                     recipients: [user.id],
                     idempotencyKey: 'scalar',
-                    notification: { ...notification, freeform } as any,
+                    notification: { ...notification, freeform } as never,
                 },
             }),
         ).rejects.toMatchObject({ body: { code: 'NOTIFICATION_INVALID_FIELDS' } })
@@ -408,7 +408,7 @@ it('reports completed mutation identities when application date fields exceed th
         body: {
             recipients: [okUser.id],
             idempotencyKey: 'within-8k',
-            notification: { type: 'ok', [okField]: new Date() } as any,
+            notification: { type: 'ok', [okField]: new Date() } as never,
         },
     })
     expect((await okApp.request('/notification/list', okUser.headers)).status).toBe(200)
@@ -421,7 +421,7 @@ it('reports completed mutation identities when application date fields exceed th
         body: {
             recipients: [user.id],
             idempotencyKey: 'large-date-field',
-            notification: { type: 'large', [field]: new Date() } as any,
+            notification: { type: 'large', [field]: new Date() } as never,
         },
     })
     const item = created.results[0]!
