@@ -17,17 +17,19 @@ export function serverActor(headers?: Headers): NotificationActor {
 export function isolated<T extends { headers: Headers }>(event: T): T {
     const data = { ...event } as Record<string, unknown>
     delete data.headers
-    let recipient: Record<string, unknown> | undefined
-    let context: unknown
     if (data.recipient && typeof data.recipient === 'object') {
-        recipient = { ...data.recipient }
-        context = recipient.context
-        delete recipient.context
+        const recipient = { ...data.recipient }
+        const context = Reflect.get(recipient, 'context')
+        Reflect.deleteProperty(recipient, 'context')
         data.recipient = recipient
+        const copied = structuredClone(data)
+        // `copied.recipient` was cloned from the plain object created above.
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Cloned recipient object preserves object shape.
+        Reflect.set(copied.recipient as object, 'context', context)
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Copy the same callback fields while rebuilding Headers.
+        return { ...copied, headers: new Headers(event.headers) } as T
     }
     const copied = structuredClone(data)
-    if (recipient && copied.recipient && typeof copied.recipient === 'object')
-        Reflect.set(copied.recipient, 'context', context)
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Copy the same callback fields while rebuilding Headers.
     return { ...copied, headers: new Headers(event.headers) } as T
 }

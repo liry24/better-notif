@@ -47,25 +47,18 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
     let disposed = false
     let getAuthStatus = auth
     let syncBeforeRefetch = beforeRefetch
-    const requests = new Map<string, number>()
+    const requests = new Map<string, symbol>()
 
     const encodeFields = () => (query.fields === undefined ? {} : { fields: JSON.stringify(query.fields) })
 
     const createQueryAtom = <T>(path: string, buildQuery: () => Record<string, unknown>) => {
         let inFlight: Promise<void> | undefined
 
-        const waitReplacement = async (started: number, generation: number, request: number): Promise<void> => {
-            if (
-                disposed ||
-                started !== epoch.get() ||
-                generation !== revision ||
-                requests.get(path) === request ||
-                !inFlight
-            ) {
-                return
+        const waitReplacement = (started: number, generation: number): Promise<void> | undefined => {
+            if (disposed || started !== epoch.get() || generation !== revision) {
+                return undefined
             }
-            await inFlight
-            await waitReplacement(started, generation, request)
+            return inFlight?.then(() => waitReplacement(started, generation))
         }
 
         const runFetch = async (
@@ -85,7 +78,7 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
 
             const started = epoch.get()
             const generation = revision
-            const request = (requests.get(path) ?? 0) + 1
+            const request = Symbol()
             requests.set(path, request)
             const current = () =>
                 !disposed && started === epoch.get() && generation === revision && requests.get(path) === request
@@ -138,7 +131,7 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
             } finally {
                 if (inFlight === execute) inFlight = undefined
             }
-            await waitReplacement(started, generation, request)
+            await waitReplacement(started, generation)
         }
 
         const refetchAtom: AuthQueryState<T>['refetch'] = async (queryParams) => {
@@ -160,12 +153,12 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
         onMount(store, () => {
             if (isServer()) return undefined
             let mounted = true
-            const mountedCounter = requests.get(path) ?? 0
+            const mountedRequest = requests.get(path)
             const unlisten = signal.listen(() => {
-                if (!disposed && store.lc > 0) void runFetch(false)
+                if (store.lc > 0) void runFetch(false)
             })
             queueMicrotask(() => {
-                if (!disposed && mounted && (requests.get(path) ?? 0) === mountedCounter) {
+                if (!disposed && mounted && requests.get(path) === mountedRequest) {
                     void runFetch(false)
                 }
             })
@@ -218,7 +211,9 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
                     query.fields === undefined
                         ? undefined
                         : Object.fromEntries(
-                              Object.entries(query.fields).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+                              Object.keys(query.fields)
+                                  .toSorted()
+                                  .map((name) => [name, Reflect.get(query.fields!, name)]),
                           ),
             })
         },
@@ -241,7 +236,11 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
             const ready = syncBeforeRefetch()
             if (ready instanceof Promise && !(await ready)) return
             cursor = undefined
-            settle(getAuthStatus() !== 'unauthenticated')
+            if (getAuthStatus() === 'unauthenticated') {
+                settle(false)
+                return
+            }
+            settle(true)
             await Promise.all([listQuery.runFetch(true), countQuery.runFetch(true)])
         },
         dispose() {

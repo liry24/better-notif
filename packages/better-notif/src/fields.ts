@@ -212,18 +212,16 @@ function normalizeJSON(value: unknown, ancestors = new Set<object>(), depth = 0,
         if (value.length > maxJsonNodes - budget.count) return { ok: false }
         const keys = Reflect.ownKeys(value)
         if (keys.length !== value.length + 1) return { ok: false }
-        for (const key of keys) {
-            if (key === 'length') continue
-            if (typeof key !== 'string' || !/^(0|[1-9]\d*)$/u.test(key)) return { ok: false }
-            const index = Number(key)
-            if (!Number.isInteger(index) || index >= value.length) return { ok: false }
-            const descriptor = Object.getOwnPropertyDescriptor(value, key)
+        const descriptors: PropertyDescriptor[] = []
+        for (let i = 0; i < value.length; i++) {
+            const descriptor = Object.getOwnPropertyDescriptor(value, i)
             if (!descriptor || descriptor.enumerable !== true || !('value' in descriptor)) return { ok: false }
+            descriptors.push(descriptor)
         }
         ancestors.add(value)
         const out: unknown[] = []
-        for (let i = 0; i < value.length; i++) {
-            const child = normalizeJSON(value[i], ancestors, depth + 1, budget)
+        for (const descriptor of descriptors) {
+            const child = normalizeJSON(descriptor.value, ancestors, depth + 1, budget)
             if (!child.ok) {
                 ancestors.delete(value)
                 return { ok: false }
@@ -285,8 +283,6 @@ function matchesField(value: unknown, field: Pick<DBFieldAttribute, 'type' | 're
             return typeof value === 'boolean'
         case 'date':
             return value instanceof Date && Number.isFinite(value.getTime())
-        case 'json':
-            return normalizeJSONContainer(value) !== undefined
         case 'string[]':
             return Array.isArray(value) && normalizeJSON(value).ok && value.every((v) => typeof v === 'string')
         case 'number[]':
@@ -313,7 +309,11 @@ async function validate(validator: StandardSchemaV1, value: unknown) {
 async function fingerprint(value: unknown) {
     const canonical = JSON.stringify(value, (_key, item: unknown) => {
         if (item && typeof item === 'object' && !Array.isArray(item)) {
-            return Object.fromEntries(Object.entries(item).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+            return Object.fromEntries(
+                Object.keys(item)
+                    .toSorted()
+                    .map((key) => [key, Reflect.get(item, key)]),
+            )
         }
         return item
     })
@@ -365,7 +365,7 @@ export function scopeIn<F extends string, V extends string | number>(
     return { where: [{ field, operator: 'in', value: unique }] }
 }
 
-const denyScope = (): never => {
+function denyScope(): never {
     throw new APIError('FORBIDDEN', {
         code: 'NOTIFICATION_ACCESS_DENIED',
         message: 'Invalid notification list access scope',
@@ -731,9 +731,9 @@ export function createNotificationModel<F extends NotificationFields, K extends 
             Object.keys(scope).length !== 1 ||
             !Object.hasOwn(scope, 'where')
         )
-            return denyScope()
+            denyScope()
         const terms: unknown = Reflect.get(scope, 'where')
-        if (!Array.isArray(terms) || terms.length > 20) return denyScope()
+        if (!Array.isArray(terms) || terms.length > 20) denyScope()
         const scopeFields: Record<string, DBFieldAttribute> = {
             id: { type: 'string' },
             ...baseFields,
@@ -746,7 +746,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                 Array.isArray(term) ||
                 Object.keys(term).some((key) => !['field', 'operator', 'value'].includes(key))
             )
-                return denyScope()
+                denyScope()
             const name: unknown = Reflect.get(term, 'field'),
                 operator: unknown = Reflect.get(term, 'operator') ?? 'eq',
                 value: unknown = Reflect.get(term, 'value')
@@ -756,29 +756,29 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                 typeof operator !== 'string' ||
                 !['eq', 'ne', 'lt', 'lte', 'gt', 'gte', 'in'].includes(operator)
             )
-                return denyScope()
+                denyScope()
             const field = scopeFields[name]!
             if (
                 field.transform ||
                 (!['string', 'number', 'boolean', 'date'].includes(String(field.type)) && !Array.isArray(field.type))
             )
-                return denyScope()
+                denyScope()
             if (operator === 'in') {
-                if (field.type !== 'string' && field.type !== 'number' && !Array.isArray(field.type)) return denyScope()
+                if (field.type !== 'string' && field.type !== 'number' && !Array.isArray(field.type)) denyScope()
                 if (
                     !Array.isArray(value) ||
                     value.length < 1 ||
                     value.length > 100 ||
                     !value.every((item: unknown) => item !== null && matchesField(item, field))
                 )
-                    return denyScope()
+                    denyScope()
             } else if (
                 !Object.hasOwn(term, 'value') ||
                 value === undefined ||
                 (value === null && ['lt', 'lte', 'gt', 'gte'].includes(operator)) ||
                 !matchesField(value, { ...field, required: false })
             )
-                return denyScope()
+                denyScope()
             // Every policy term is ANDed with mandatory ownership and the requested filters.
             // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Every native operator and value is checked above.
             return { field: name, operator, value, connector: 'AND' } as Where
@@ -789,7 +789,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
             Object.entries(content).filter(
                 ([name]) =>
                     !Object.hasOwn(fields, name) ||
-                    (Object.hasOwn(logicalFields(String(content.type)), name) && fields[name]?.returned !== false),
+                    (Object.hasOwn(logicalFields(String(content.type)), name) && fields[name]!.returned !== false),
             ),
         )
     }

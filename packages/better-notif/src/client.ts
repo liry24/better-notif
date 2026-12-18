@@ -129,8 +129,8 @@ export function notificationClient<A extends AuthConstraint = DefaultAuth>(
                 session?: { id?: string | null } | null
             }>
 
-            const authKeyOf = (state: SessionAtomState | undefined): string | null => {
-                const data = state?.data
+            const authKeyOf = (state: SessionAtomState): string | null => {
+                const data = state.data
                 if (!data?.user?.id) return null
                 const sessionId = data.session?.id
                 return `${data.user.id}\0${typeof sessionId === 'string' ? sessionId : ''}`
@@ -170,28 +170,27 @@ export function notificationClient<A extends AuthConstraint = DefaultAuth>(
                 if (activeKey === undefined || activeKey === cachedAuthKey) return
                 const switched = cachedAuthKey !== undefined
                 cachedAuthKey = activeKey
-                if (activeKey === null) {
-                    if (lastSessionKey !== null) {
-                        lastSessionKey = null
-                        defaults.replace(defaultQuery)
-                    }
-                    if (switched) clear()
-                    return
-                }
                 if (lastSessionKey !== null && lastSessionKey !== activeKey) {
                     defaults.replace(defaultQuery)
                 }
                 lastSessionKey = activeKey
-                if (switched) reset()
+                if (switched) {
+                    if (activeKey === null) clear()
+                    else reset()
+                }
             }
             const syncBeforeRefetch: SyncBeforeRefetch = () => {
                 if (!staleUnmountedSession) {
                     syncCachedAuth()
                     return undefined
                 }
-                return (pendingSync ??= (async () => {
+                if (pendingSync) return pendingSync
+                const current = session.value
+                if (!current) return Promise.resolve(false)
+                const runRefresh = current.refetch.bind(current)
+                pendingSync = (async () => {
                     try {
-                        await session.value?.refetch()
+                        await runRefresh()
                     } catch {
                         // Fail closed if refreshing a stale unmounted session fails.
                     } finally {
@@ -199,7 +198,8 @@ export function notificationClient<A extends AuthConstraint = DefaultAuth>(
                     }
                     syncCachedAuth()
                     return !staleUnmountedSession
-                })())
+                })()
+                return pendingSync
             }
             defaults.bindAuth(authStatus, syncBeforeRefetch)
             onSet(session, ({ newValue }) => {
