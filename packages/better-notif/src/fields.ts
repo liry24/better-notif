@@ -197,78 +197,64 @@ const forbiddenKeys = new Set(['__proto__', 'prototype', 'constructor'])
 const maxJsonDepth = 32
 const maxJsonNodes = 10_000
 
+const invalidJson = Symbol()
 type JSONScalar = string | number | boolean | null
 type JSONContainer = Record<string, unknown> | unknown[]
-type JSONResult = { ok: true; value: JSONScalar | JSONContainer } | { ok: false }
+type JSONResult = JSONScalar | JSONContainer | typeof invalidJson
 
-function normalizeJSON(value: unknown, ancestors = new Set<object>(), depth = 0, budget = { count: 0 }): JSONResult {
-    if (budget.count >= maxJsonNodes) return { ok: false }
-    budget.count++
-    if (value === null || typeof value === 'string' || typeof value === 'boolean') return { ok: true, value }
-    if (typeof value === 'number') return Number.isFinite(value) ? { ok: true, value } : { ok: false }
-    if (typeof value !== 'object' || depth >= maxJsonDepth || ancestors.has(value)) return { ok: false }
+function normalizeJSONObject(value: object, depth = 0, budget = { count: 1 }): JSONContainer | typeof invalidJson {
+    if (depth >= maxJsonDepth) return invalidJson
     if (Array.isArray(value)) {
-        if (Object.getPrototypeOf(value) !== Array.prototype) return { ok: false }
-        if (value.length > maxJsonNodes - budget.count) return { ok: false }
+        if (Object.getPrototypeOf(value) !== Array.prototype) return invalidJson
+        if (value.length > maxJsonNodes - budget.count) return invalidJson
         const keys = Reflect.ownKeys(value)
-        if (keys.length !== value.length + 1) return { ok: false }
+        if (keys.length !== value.length + 1) return invalidJson
         const descriptors: PropertyDescriptor[] = []
         for (let i = 0; i < value.length; i++) {
             const descriptor = Object.getOwnPropertyDescriptor(value, i)
-            if (!descriptor || descriptor.enumerable !== true || !('value' in descriptor)) return { ok: false }
+            if (!descriptor || descriptor.enumerable !== true || !('value' in descriptor)) return invalidJson
             descriptors.push(descriptor)
         }
-        ancestors.add(value)
         const out: unknown[] = []
         for (const descriptor of descriptors) {
-            const child = normalizeJSON(descriptor.value, ancestors, depth + 1, budget)
-            if (!child.ok) {
-                ancestors.delete(value)
-                return { ok: false }
-            }
-            out.push(child.value)
+            const child = normalizeJSON(descriptor.value, depth + 1, budget)
+            if (child === invalidJson) return invalidJson
+            out.push(child)
         }
-        ancestors.delete(value)
-        return { ok: true, value: out }
+        return out
     }
     const prototype: unknown = Object.getPrototypeOf(value)
-    if (prototype !== Object.prototype && prototype !== null) return { ok: false }
-    ancestors.add(value)
+    if (prototype !== Object.prototype && prototype !== null) return invalidJson
     const out: Record<string, unknown> = {}
     for (const key of Reflect.ownKeys(value)) {
-        if (typeof key !== 'string' || forbiddenKeys.has(key)) {
-            ancestors.delete(value)
-            return { ok: false }
-        }
+        if (typeof key !== 'string' || forbiddenKeys.has(key)) return invalidJson
         const descriptor = Object.getOwnPropertyDescriptor(value, key)
-        if (!descriptor || descriptor.enumerable !== true || !('value' in descriptor)) {
-            ancestors.delete(value)
-            return { ok: false }
-        }
+        if (!descriptor || descriptor.enumerable !== true || !('value' in descriptor)) return invalidJson
         if (descriptor.value === undefined) {
-            if (budget.count >= maxJsonNodes) {
-                ancestors.delete(value)
-                return { ok: false }
-            }
+            if (budget.count >= maxJsonNodes) return invalidJson
             budget.count++
             continue
         }
-        const child = normalizeJSON(descriptor.value, ancestors, depth + 1, budget)
-        if (!child.ok) {
-            ancestors.delete(value)
-            return { ok: false }
-        }
-        out[key] = child.value
+        const child = normalizeJSON(descriptor.value, depth + 1, budget)
+        if (child === invalidJson) return invalidJson
+        out[key] = child
     }
-    ancestors.delete(value)
-    return { ok: true, value: out }
+    return out
+}
+
+function normalizeJSON(value: unknown, depth = 0, budget = { count: 0 }): JSONResult {
+    if (budget.count >= maxJsonNodes) return invalidJson
+    budget.count++
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
+    if (typeof value === 'number') return Number.isFinite(value) ? value : invalidJson
+    if (typeof value !== 'object') return invalidJson
+    return normalizeJSONObject(value, depth, budget)
 }
 
 function normalizeJSONContainer(value: unknown): JSONContainer | undefined {
     if (value === null || typeof value !== 'object') return undefined
-    const result = normalizeJSON(value)
-    if (!result.ok || result.value === null || typeof result.value !== 'object') return undefined
-    return result.value
+    const result = normalizeJSONObject(value)
+    return result === invalidJson ? undefined : result
 }
 
 function matchesField(value: unknown, field: Pick<DBFieldAttribute, 'type' | 'required'>): boolean {
@@ -284,9 +270,17 @@ function matchesField(value: unknown, field: Pick<DBFieldAttribute, 'type' | 're
         case 'date':
             return value instanceof Date && Number.isFinite(value.getTime())
         case 'string[]':
-            return Array.isArray(value) && normalizeJSON(value).ok && value.every((v) => typeof v === 'string')
+            return (
+                Array.isArray(value) &&
+                normalizeJSONContainer(value) !== undefined &&
+                value.every((v) => typeof v === 'string')
+            )
         case 'number[]':
-            return Array.isArray(value) && normalizeJSON(value).ok && value.every((v) => typeof v === 'number')
+            return (
+                Array.isArray(value) &&
+                normalizeJSONContainer(value) !== undefined &&
+                value.every((v) => typeof v === 'number')
+            )
         default:
             return false
     }
@@ -395,7 +389,7 @@ function toDBFieldAttribute(field: NotificationField): DBFieldAttribute {
         transform: {
             ...(input ? { input } : {}),
             async output(value) {
-                if ((value === null || (field.type === 'json' && value === 'null')) && !field.required) return null
+                if (field.type === 'json' && value === 'null' && !field.required) return null
                 const transformed = output ? await output(value) : value
                 if (typeof transformed !== 'string') return transformed
                 // Core's fallback JSON decoder revives strings as Dates. Parse containers first.
@@ -477,11 +471,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
     for (const [name, attribute] of Object.entries(baseFields)) {
         const column = attribute.fieldName ?? name
         const normalizedColumn = normalizedCol(column)
-        if (
-            !/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(column) ||
-            columns.has(column.toLowerCase()) ||
-            normalizedColumns.has(normalizedColumn)
-        )
+        if (columns.has(column.toLowerCase()) || normalizedColumns.has(normalizedColumn))
             throw new Error(`Conflicting notification column: ${column}`)
         columns.add(column.toLowerCase())
         normalizedColumns.add(normalizedColumn)
@@ -504,7 +494,7 @@ export function createNotificationModel<F extends NotificationFields, K extends 
         reserved.add(name.toLowerCase())
         columns.add(column.toLowerCase())
         normalizedColumns.add(normalizedColumn)
-        const field: NotificationField = { ...attribute, required: attribute.required !== false }
+        const field: NotificationField = { ...attribute }
         if (field.input === false && field.required && field.defaultValue === undefined)
             throw new Error(`Non-input required field needs a default: ${name}`)
         if (field.transform?.input) {
@@ -623,8 +613,8 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                             }
                         } else {
                             const normalized = normalizeJSON(value)
-                            if (normalized.ok) {
-                                value = normalized.value
+                            if (normalized !== invalidJson) {
+                                value = normalized
                             } else {
                                 current = false
                                 value = null
@@ -652,8 +642,8 @@ export function createNotificationModel<F extends NotificationFields, K extends 
                         }
                     } else {
                         const normalized = normalizeJSON(value)
-                        if (normalized.ok) {
-                            value = normalized.value
+                        if (normalized !== invalidJson) {
+                            value = normalized
                         } else {
                             current = false
                             value = null

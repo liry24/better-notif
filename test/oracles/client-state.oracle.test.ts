@@ -2144,6 +2144,11 @@ function modelClientSession(h: ClientSessionHistory): readonly Entry[] {
         sessionRefetches: m.sessionRefetches,
     })
 
+    const replaceDefaultQuery = () => {
+        m.defaultType = baseDefaultType
+        m.defaultHasData = false
+        m.defaultPending = activeAuth() !== null
+    }
     const resetViews = () => {
         m.epoch++
         const pend = activeAuth() !== null
@@ -2171,13 +2176,13 @@ function modelClientSession(h: ClientSessionHistory): readonly Entry[] {
         if (activeKey === null) {
             if (m.lastSessionKey !== null) {
                 m.lastSessionKey = null
-                m.defaultType = baseDefaultType
+                replaceDefaultQuery()
             }
             if (switched) clearViews()
             return
         }
         if (m.lastSessionKey !== null && m.lastSessionKey !== activeKey) {
-            m.defaultType = baseDefaultType
+            replaceDefaultQuery()
         }
         m.lastSessionKey = activeKey
         if (switched) resetViews()
@@ -2225,7 +2230,7 @@ function modelClientSession(h: ClientSessionHistory): readonly Entry[] {
                 if (nextKey === null) {
                     if (m.lastSessionKey !== null) {
                         m.lastSessionKey = null
-                        m.defaultType = baseDefaultType
+                        replaceDefaultQuery()
                     }
                     if (m.cachedAuthKey !== null) {
                         m.cachedAuthKey = null
@@ -2234,7 +2239,7 @@ function modelClientSession(h: ClientSessionHistory): readonly Entry[] {
                 } else {
                     if (m.lastSessionKey !== null && m.lastSessionKey !== nextKey) {
                         m.lastSessionKey = nextKey
-                        m.defaultType = baseDefaultType
+                        replaceDefaultQuery()
                     }
                     if (m.cachedAuthKey !== undefined && nextKey !== m.cachedAuthKey) {
                         m.cachedAuthKey = undefined
@@ -2259,7 +2264,7 @@ function modelClientSession(h: ClientSessionHistory): readonly Entry[] {
                 if (m.cachedAuthKey !== null || wasRefreshing) {
                     if (m.lastSessionKey !== null) {
                         m.lastSessionKey = null
-                        m.defaultType = baseDefaultType
+                        replaceDefaultQuery()
                     }
                     m.cachedAuthKey = null
                     clearViews()
@@ -2269,7 +2274,7 @@ function modelClientSession(h: ClientSessionHistory): readonly Entry[] {
             if (nextKey !== m.cachedAuthKey || wasRefreshing) {
                 const switched = m.cachedAuthKey !== undefined || wasRefreshing
                 if (m.lastSessionKey !== null && m.lastSessionKey !== nextKey) {
-                    m.defaultType = baseDefaultType
+                    replaceDefaultQuery()
                 }
                 m.lastSessionKey = nextKey
                 m.cachedAuthKey = nextKey
@@ -2343,7 +2348,7 @@ function modelClientSession(h: ClientSessionHistory): readonly Entry[] {
                         if (m.cachedAuthKey !== null || wasRefreshing) {
                             if (m.lastSessionKey !== null) {
                                 m.lastSessionKey = null
-                                m.defaultType = baseDefaultType
+                                replaceDefaultQuery()
                             }
                             m.cachedAuthKey = null
                             clearViews()
@@ -2351,7 +2356,7 @@ function modelClientSession(h: ClientSessionHistory): readonly Entry[] {
                     } else if (nextKey !== m.cachedAuthKey || wasRefreshing) {
                         const switched = m.cachedAuthKey !== undefined || wasRefreshing
                         if (m.lastSessionKey !== null && m.lastSessionKey !== nextKey) {
-                            m.defaultType = baseDefaultType
+                            replaceDefaultQuery()
                         }
                         m.lastSessionKey = nextKey
                         m.cachedAuthKey = nextKey

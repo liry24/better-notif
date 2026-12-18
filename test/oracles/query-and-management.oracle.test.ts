@@ -880,6 +880,7 @@ type ManagementHistory =
               | 'adapter-throw-api-empty'
               | 'adapter-throw-api-nocode'
           readonly serial: boolean
+          readonly numericIds: boolean
           readonly limit: 1 | 2 | 4
           readonly cursor: undefined | 'n-2' | 'z-after-all'
       }
@@ -957,6 +958,7 @@ const managementArb: Arbitrary<ManagementHistory> = fc.oneof(
                 'adapter-throw-api-nocode',
             ),
             serial: fc.boolean(),
+            numericIds: fc.boolean(),
             limit: fc.constantFrom<1 | 2 | 4>(1, 2, 4),
             cursor: fc.constantFrom<undefined | 'n-2' | 'z-after-all'>(undefined, 'n-2', 'z-after-all'),
         }),
@@ -1034,7 +1036,7 @@ function reachManagement(h: ManagementHistory): readonly ManagementState[] {
     const states = new Set<ManagementState>()
     const willFail =
         isMgmtFault(h.faultMode) || (!h.omitActor && !h.actorManaged && h.accessPolicy === 'deny-non-managed')
-    const explicitIds = ['n-1', 'n-2', 'n-3', 'n-missing']
+    const explicitIds = h.numericIds ? ['10', '2', 'n-1', 'n-missing'] : ['n-1', 'n-2', 'n-3', 'n-missing']
     const scopedRows = MGMT_BASE_ROWS.filter((r) => h.targetUsers === 'all' || r.userId === 'u-1')
     const candidates =
         h.mode === 'ids'
@@ -1133,7 +1135,7 @@ function modelManagement(h: ManagementHistory): readonly Entry[] {
         return [['unreadCount', { count: matching.length }]]
     }
 
-    const explicitIds = ['n-1', 'n-2', 'n-3', 'n-missing']
+    const explicitIds = h.numericIds ? ['10', '2', 'n-1', 'n-missing'] : ['n-1', 'n-2', 'n-3', 'n-missing']
     const scopedRows = MGMT_BASE_ROWS.filter((r) => h.targetUsers === 'all' || r.userId === 'u-1')
     const candidates =
         h.mode === 'ids'
@@ -1311,6 +1313,7 @@ oracleProperty<ManagementHistory, readonly Entry[]>({
                     hookBehavior: 'ok',
                     faultMode: 'none',
                     serial: false,
+                    numericIds: false,
                     limit: 2,
                     cursor: 'z-after-all',
                 }),
@@ -1329,6 +1332,7 @@ oracleProperty<ManagementHistory, readonly Entry[]>({
                     hookBehavior: 'ok',
                     faultMode: 'none',
                     serial: false,
+                    numericIds: false,
                     limit: 4,
                     cursor: undefined,
                 }),
@@ -1347,6 +1351,7 @@ oracleProperty<ManagementHistory, readonly Entry[]>({
                     hookBehavior: 'none',
                     faultMode: 'concurrent-delete',
                     serial: false,
+                    numericIds: false,
                     limit: 4,
                     cursor: undefined,
                 }),
@@ -1365,6 +1370,7 @@ oracleProperty<ManagementHistory, readonly Entry[]>({
                     hookBehavior: 'none',
                     faultMode: 'concurrent-delete',
                     serial: false,
+                    numericIds: false,
                     limit: 4,
                     cursor: undefined,
                 }),
@@ -1383,6 +1389,7 @@ oracleProperty<ManagementHistory, readonly Entry[]>({
                     hookBehavior: 'none',
                     faultMode: 'adapter-throw-api-other',
                     serial: false,
+                    numericIds: false,
                     limit: 2,
                     cursor: undefined,
                 }),
@@ -1401,6 +1408,7 @@ oracleProperty<ManagementHistory, readonly Entry[]>({
                     hookBehavior: 'none',
                     faultMode: 'adapter-throw-api-empty',
                     serial: false,
+                    numericIds: false,
                     limit: 1,
                     cursor: undefined,
                 }),
@@ -1419,6 +1427,7 @@ oracleProperty<ManagementHistory, readonly Entry[]>({
                     hookBehavior: 'none',
                     faultMode: 'adapter-throw-api-nocode',
                     serial: false,
+                    numericIds: false,
                     limit: 1,
                     cursor: undefined,
                 }),
@@ -1437,7 +1446,46 @@ oracleProperty<ManagementHistory, readonly Entry[]>({
                     hookBehavior: 'ok',
                     faultMode: 'none',
                     serial: false,
+                    numericIds: false,
                     limit: 1,
+                    cursor: undefined,
+                }),
+            },
+            {
+                name: 'mutate-serial-numeric-ids',
+                enters: ['mutated-not-found'],
+                build: () => ({
+                    op: 'mutate',
+                    mode: 'ids',
+                    targetUsers: 'all',
+                    action: 'read',
+                    omitActor: true,
+                    actorManaged: true,
+                    accessPolicy: 'allow',
+                    hookBehavior: 'none',
+                    faultMode: 'none',
+                    serial: true,
+                    numericIds: true,
+                    limit: 2,
+                    cursor: undefined,
+                }),
+            },
+            {
+                name: 'mutate-string-numeric-ids',
+                enters: ['mutated-not-found'],
+                build: () => ({
+                    op: 'mutate',
+                    mode: 'ids',
+                    targetUsers: 'all',
+                    action: 'read',
+                    omitActor: true,
+                    actorManaged: true,
+                    accessPolicy: 'allow',
+                    hookBehavior: 'none',
+                    faultMode: 'none',
+                    serial: false,
+                    numericIds: true,
+                    limit: 2,
                     cursor: undefined,
                 }),
             },
@@ -1649,9 +1697,10 @@ oracleProperty<ManagementHistory, readonly Entry[]>({
                     : {}),
             }
 
+            const explicitIds = h.numericIds ? ['10', '2', 'n-1', 'n-missing'] : ['n-1', 'n-2', 'n-3', 'n-missing']
             const target = {
                 userIds: h.targetUsers === 'all' ? ('all' as const) : ['u-1'],
-                ...(h.mode === 'ids' ? { ids: ['n-1', 'n-2', 'n-3', 'n-missing'] } : {}),
+                ...(h.mode === 'ids' ? { ids: explicitIds } : {}),
                 ...(h.cursor ? { cursor: h.cursor } : {}),
                 limit: h.limit,
             }
