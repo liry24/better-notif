@@ -39,7 +39,17 @@ jobs:
             - run: vp run workspace:check
             - run: vp run unused
             - run: vp run typecheck
+            - run: vp run oracles:ownership
             - run: vp run test:unit
+    oracles:
+        permissions: { contents: read }
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with: { persist-credentials: false }
+            - uses: ./.github/actions/setup
+            - run: vp run test:oracles
     test:
         permissions: { contents: read }
         strategy:
@@ -115,7 +125,7 @@ jobs:
             - run: node test/runtime/packed.mjs
     ci-ok:
         if: always()
-        needs: [build, quality, test, consumer, runtime]
+        needs: [build, quality, test, oracles, consumer, runtime]
         runs-on: ubuntu-latest
         timeout-minutes: 15
         steps:
