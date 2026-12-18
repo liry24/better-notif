@@ -19,33 +19,20 @@ function encodeBase64Url(text: string): string {
 
 function decodeBase64Url(encoded: string): string {
     if (!/^[A-Za-z0-9_-]+$/u.test(encoded)) throw new TypeError('Invalid base64url')
-    const padded = encoded
-        .replace(/-/gu, '+')
-        .replace(/_/gu, '/')
-        .padEnd(Math.ceil(encoded.length / 4) * 4, '=')
-    const binary = atob(padded)
+    const binary = atob(encoded.replace(/-/gu, '+').replace(/_/gu, '/'))
     const bytes = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
     return decoder.decode(bytes)
 }
 
 export function compareUtf8(a: string, b: string): number {
-    const len = Math.min(a.length, b.length)
-    for (let i = 0; i < len; i++) {
-        const ca = a.charCodeAt(i)
-        const cb = b.charCodeAt(i)
-        if (ca !== cb) {
-            if (ca < 0xd800 && cb < 0xd800) return ca - cb
-            const left = encoder.encode(a)
-            const right = encoder.encode(b)
-            const byteLen = Math.min(left.length, right.length)
-            for (let j = 0; j < byteLen; j++) {
-                if (left[j] !== right[j]) return left[j]! - right[j]!
-            }
-            return left.length - right.length
-        }
+    const left = encoder.encode(a)
+    const right = encoder.encode(b)
+    const byteLen = Math.min(left.length, right.length)
+    for (let j = 0; j < byteLen; j++) {
+        if (left[j] !== right[j]) return left[j]! - right[j]!
     }
-    return a.length - b.length
+    return left.length - right.length
 }
 
 const unsignedInt = /^(?:0|[1-9]\d*)$/u

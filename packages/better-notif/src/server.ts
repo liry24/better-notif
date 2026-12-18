@@ -39,13 +39,16 @@ const uniqueCodes = new Set([
 ])
 
 function isUniqueConstraintError(error: unknown, depth = 0): boolean {
-    if (!error || typeof error !== 'object' || depth > 4) return false
-    const code = String(
-        Reflect.get(error, 'code') ?? Reflect.get(error, 'errcode') ?? Reflect.get(error, 'errno') ?? '',
+    return (
+        error !== null &&
+        typeof error === 'object' &&
+        depth <= 4 &&
+        (uniqueCodes.has(
+            String(Reflect.get(error, 'code') ?? Reflect.get(error, 'errcode') ?? Reflect.get(error, 'errno') ?? ''),
+        ) ||
+            (error instanceof Error && /unique|duplicate/iu.test(error.message)) ||
+            isUniqueConstraintError(Reflect.get(error, 'cause'), depth + 1))
     )
-    if (uniqueCodes.has(code)) return true
-    if (error instanceof Error && /unique|duplicate/iu.test(error.message)) return true
-    return isUniqueConstraintError(Reflect.get(error, 'cause'), depth + 1)
 }
 
 async function relatedIn<T extends { id: string; userId: string }>(
@@ -159,11 +162,11 @@ export async function send<TContext, F extends NotificationFields, K extends Not
         for (const row of existingRows) existingByUserId.set(row.userId, row)
     }
 
+    const afterCreate = options.hooks?.create?.after
     const hasAccessCreate = Boolean(options.access?.create)
     const hasPreWriteCallbacks = Boolean(
         hasAccessCreate || options.loadContext || input.filter || options.hooks?.create?.before,
     )
-    const hasAfterHook = Boolean(options.hooks?.create?.after)
 
     if (input.recipients !== 'all') {
         const needUserIds = hasAccessCreate ? targetIds : targetIds.filter((userId) => !existingByUserId.has(userId))
@@ -173,7 +176,7 @@ export async function send<TContext, F extends NotificationFields, K extends Not
                 where: [{ field: 'id', value: needUserIds[0]! }],
             })
             if (singleUser) prefetchedUsers.set(singleUser.id, singleUser)
-        } else if (needUserIds.length > 1) {
+        } else if (needUserIds.length) {
             const users = await ctx.adapter.findMany<RecipientData['user']>({
                 model: 'user',
                 where: [{ field: 'id', operator: 'in', value: needUserIds }],
@@ -188,12 +191,6 @@ export async function send<TContext, F extends NotificationFields, K extends Not
     let hasPreWriteRelatedError = false
 
     const loadRelatedBatch = async (userIds: string[]) => {
-        if (userIds.length === 0) {
-            return {
-                accounts: new Map<string, RecipientAccount[]>(),
-                sessions: new Map<string, RecipientSession[]>(),
-            }
-        }
         const [accountRows, sessionRows] = await Promise.all([
             options.recipient?.accounts === false
                 ? Promise.resolve([])
@@ -225,11 +222,7 @@ export async function send<TContext, F extends NotificationFields, K extends Not
         const needRelatedIds = (
             hasAccessCreate ? targetIds : targetIds.filter((userId) => !existingByUserId.has(userId))
         ).filter((userId) => prefetchedUsers.has(userId))
-        if (
-            needRelatedIds.length > 0 &&
-            (options.recipient?.accounts !== false ||
-                (options.recipient?.sessions !== false && !ctx.options.secondaryStorage))
-        ) {
+        if (needRelatedIds.length > 0) {
             try {
                 const loaded = await loadRelatedBatch(needRelatedIds)
                 accountsByUserId = loaded.accounts
@@ -266,64 +259,61 @@ export async function send<TContext, F extends NotificationFields, K extends Not
         return { ...data, context: loadedContext }
     }
 
-    const deferAfterHooks = !hasPreWriteCallbacks && hasAfterHook
-    const deferredAfter: { index: number; userId: string; notification: Notification<F, K> }[] = []
-    const results: RecipientResult<F, K>[] = []
+    const deferAfterHooks = !hasPreWriteCallbacks && Boolean(afterCreate)
+    type Outcome =
+        | { kind: 'done'; result: RecipientResult<F, K> }
+        | { kind: 'deferred'; userId: string; notification: Notification<F, K> }
+    const outcomes: Outcome[] = []
     // Scan at most 100 candidates per call; use application jobs and ID batches for large audiences.
-    for (const [index, userId] of targetIds.entries()) {
+    for (const userId of targetIds) {
         try {
-            const outcome = await sendOne(
-                ctx,
-                options,
-                model,
-                input,
-                userId,
-                actor,
-                existingByUserId.get(userId) ?? null,
-                prefetchedUsers.get(userId) ?? null,
-                loadRecipientContext,
-                deferAfterHooks,
-            )
-            results.push(outcome.result)
-            if (outcome.deferred) {
-                deferredAfter.push({
-                    index,
+            outcomes.push(
+                await sendOne(
+                    ctx,
+                    options,
+                    model,
+                    input,
                     userId,
-                    notification: outcome.deferred,
-                })
-            }
+                    actor,
+                    existingByUserId.get(userId) ?? null,
+                    prefetchedUsers.get(userId) ?? null,
+                    loadRecipientContext,
+                    deferAfterHooks,
+                    afterCreate,
+                ),
+            )
         } catch (error) {
             const known = error instanceof APIError && error.body?.code?.startsWith('NOTIFICATION_')
             if (!known) ctx.logger.error('Notification recipient processing failed', { userId })
-            results.push({
-                userId,
-                status: 'failed',
-                error: {
-                    code: known ? error.body!.code! : 'NOTIFICATION_SEND_FAILED',
-                    message: known ? error.body!.message! : 'Recipient processing failed; retry this user ID',
+            outcomes.push({
+                kind: 'done',
+                result: {
+                    userId,
+                    status: 'failed',
+                    error: {
+                        code: known ? error.body!.code! : 'NOTIFICATION_SEND_FAILED',
+                        message: known ? error.body!.message! : 'Recipient processing failed; retry this user ID',
+                    },
                 },
             })
         }
     }
 
-    if (deferredAfter.length > 0 && options.hooks?.create?.after) {
-        const createdIds = deferredAfter.map((item) => item.userId)
+    const deferred = outcomes.filter((item) => item.kind === 'deferred')
+    const deferredResults = new Map<string, RecipientResult<F, K>>()
+    if (deferred.length > 0 && afterCreate) {
+        const createdIds = deferred.map((item) => item.userId)
         let afterContextError: unknown
         let hasAfterContextError = false
-        if (
-            options.recipient?.accounts !== false ||
-            (options.recipient?.sessions !== false && !ctx.options.secondaryStorage)
-        ) {
-            try {
-                const loaded = await loadRelatedBatch(createdIds)
-                accountsByUserId = loaded.accounts
-                sessionsByUserId = loaded.sessions
-            } catch (error) {
-                afterContextError = error
-                hasAfterContextError = true
-            }
+        try {
+            const loaded = await loadRelatedBatch(createdIds)
+            accountsByUserId = loaded.accounts
+            sessionsByUserId = loaded.sessions
+        } catch (error) {
+            afterContextError = error
+            hasAfterContextError = true
         }
-        for (const item of deferredAfter) {
+        for (const item of deferred) {
             if (hasAfterContextError) {
                 ctx.logger.error('Notification after hook context failed')
                 await reportHookError(ctx, options.onHookError, {
@@ -333,12 +323,12 @@ export async function send<TContext, F extends NotificationFields, K extends Not
                     hook: 'create.after',
                     error: afterContextError,
                 })
-                results[item.index] = {
+                deferredResults.set(item.userId, {
                     userId: item.userId,
                     status: 'created',
                     notification: item.notification,
                     hooks: { status: 'failed', failed: ['create.after'] },
-                }
+                })
                 continue
             }
             let hooks: NotificationHookResult
@@ -346,7 +336,7 @@ export async function send<TContext, F extends NotificationFields, K extends Not
                 const recipient = await loadRecipientContext(item.userId)
                 hooks = await after(
                     ctx,
-                    options.hooks.create.after,
+                    afterCreate,
                     {
                         operation: 'create',
                         session: actor.session,
@@ -373,15 +363,18 @@ export async function send<TContext, F extends NotificationFields, K extends Not
                 })
                 hooks = { status: 'failed', failed: ['create.after'] }
             }
-            results[item.index] = {
+            deferredResults.set(item.userId, {
                 userId: item.userId,
                 status: 'created',
                 notification: item.notification,
                 hooks,
-            }
+            })
         }
     }
 
+    const results: RecipientResult<F, K>[] = outcomes.map((item) =>
+        item.kind === 'done' ? item.result : deferredResults.get(item.userId)!,
+    )
     const hasMore = ids.length > input.limit
     return { results, hasMore, nextCursor: hasMore ? ids[input.limit - 1]! : null }
 }
@@ -397,29 +390,34 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
     prefetchedUser: RecipientData['user'] | null,
     loadRecipientContext: (userId: string) => Promise<RecipientContext<TContext>>,
     deferAfterHook: boolean,
-): Promise<{ result: RecipientResult<F, K>; deferred?: Notification<F, K> }> {
+    afterCreate: NonNullable<NotificationOptions<TContext, F, K>['hooks']>['create'] extends infer C
+        ? C extends { after?: infer A }
+            ? A
+            : never
+        : never,
+): Promise<
+    | { kind: 'done'; result: RecipientResult<F, K> }
+    | { kind: 'deferred'; userId: string; notification: Notification<F, K> }
+> {
     const where: Where[] = [
         { field: 'userId', value: userId },
         { field: 'idempotencyKey', value: input.idempotencyKey },
     ]
     let pendingRecipient: Promise<RecipientContext<TContext>> | undefined
     const getRecipient = () => (pendingRecipient ??= loadRecipientContext(userId))
-    const event = async (
-        row: StoredNotification | null,
-        presented?: Notification<F, K>,
-    ): Promise<NotificationCreateContext<TContext, F, K>> => ({
+    const event = async (row: StoredNotification | null): Promise<NotificationCreateContext<TContext, F, K>> => ({
         operation: 'create',
         session: actor.session,
         headers: actor.headers,
         userId,
-        record: presented ?? (row ? await model.present(row) : null),
+        record: row ? await model.present(row) : null,
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- prepare validated this type and changes removes private/foreign fields.
         changes: model.changes(input.notification) as NotificationChanges<F, K>,
         recipient: await getRecipient(),
         idempotencyKey: input.idempotencyKey,
     })
     if (options.access?.create) await authorize(options.access.create, await event(existing))
-    if (existing) return { result: await duplicate(existing, input.contentHash, model) }
+    if (existing) return { kind: 'done', result: await duplicate(existing, input.contentHash, model) }
     // Check the recipient even when no application callback needs related data.
     if (!prefetchedUser)
         throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_USER_NOT_FOUND', message: 'Recipient does not exist' })
@@ -431,7 +429,7 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
                 code: 'NOTIFICATION_INVALID_FILTER_RESULT',
                 message: 'The filter must return a boolean',
             })
-        if (!matches) return { result: { userId, status: 'skipped' } }
+        if (!matches) return { kind: 'done', result: { userId, status: 'skipped' } }
     }
     if (options.hooks?.create?.before)
         await before(options.hooks.create.before, { ...(await event(null)), previous: null })
@@ -454,50 +452,28 @@ async function sendOne<TContext, F extends NotificationFields, K extends Notific
             const winner = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
             if (winner) {
                 if (options.access?.create) await authorize(options.access.create, await event(winner))
-                return { result: await duplicate(winner, input.contentHash, model) }
+                return { kind: 'done', result: await duplicate(winner, input.contentHash, model) }
             }
         }
         throw error
     }
     const notification = await model.present(created)
-    if (deferAfterHook) {
-        return {
-            result: {
-                userId,
-                status: 'created',
-                notification,
-                hooks: { status: 'skipped', failed: [] },
-            },
-            deferred: notification,
-        }
-    }
+    if (deferAfterHook) return { kind: 'deferred', userId, notification }
     let hooks: NotificationHookResult = { status: 'skipped', failed: [] }
-    if (options.hooks?.create?.after) {
-        try {
-            hooks = await after(
-                ctx,
-                options.hooks.create.after,
-                {
-                    ...(await event(created, notification)),
-                    record: notification,
-                    previous: null,
-                },
-                'create.after',
-                options.onHookError,
-            )
-        } catch (error) {
-            ctx.logger.error('Notification after hook context failed')
-            await reportHookError(ctx, options.onHookError, {
-                operation: 'create',
-                id: notification.id,
-                userId,
-                hook: 'create.after',
-                error,
-            })
-            hooks = { status: 'failed', failed: ['create.after'] }
-        }
+    if (afterCreate) {
+        hooks = await after(
+            ctx,
+            afterCreate,
+            {
+                ...(await event(null)),
+                record: notification,
+                previous: null,
+            },
+            'create.after',
+            options.onHookError,
+        )
     }
-    return { result: { userId, status: 'created', notification, hooks } }
+    return { kind: 'done', result: { userId, status: 'created', notification, hooks } }
 }
 async function duplicate<F extends NotificationFields, K extends NotificationTypes>(
     existing: StoredNotification,
@@ -544,8 +520,6 @@ export async function setState<TContext, F extends NotificationFields, K extends
         throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found' })
     const record = await model.present(previous)
     const timestamp = value ? new Date() : null
-    let hooks: NotificationHookResult = { status: 'skipped', failed: [] }
-    let updated: Notification<F, K> | undefined
     const apply = async <O extends 'setRead' | 'setArchived'>(
         operation: O,
         changes: NotificationMutationContext<F, K, O>['changes'],
@@ -553,7 +527,7 @@ export async function setState<TContext, F extends NotificationFields, K extends
         lifecycle:
             | NotificationLifecycle<NotificationMutationContext<F, K, O> & { previous: typeof record }>
             | undefined,
-    ) => {
+    ): Promise<{ notification: Notification<F, K>; changed: boolean; hooks: NotificationHookResult }> => {
         const event = {
             operation,
             changes,
@@ -564,39 +538,33 @@ export async function setState<TContext, F extends NotificationFields, K extends
             previous: record,
         }
         await authorize(policy, event, actor.managed)
-        if ((previous[field] !== null) === value) return 0
+        if ((previous[field] !== null) === value) {
+            return { notification: record, changed: false, hooks: { status: 'skipped', failed: [] } }
+        }
         await before(lifecycle?.before, event)
         const changed = await ctx.adapter.updateMany({
             model: 'notification',
             where: [...where, ...conditions, { field, operator: value ? 'eq' : 'ne', value: null }],
             update: { [field]: timestamp },
         })
-        if (changed) {
-            updated = await model.present({ ...previous, [field]: timestamp })
-            hooks = await after(
+        if (changed > 0) {
+            const updated = await model.present({ ...previous, [field]: timestamp })
+            const hooks = await after(
                 ctx,
                 lifecycle?.after,
                 { ...event, record: updated },
                 `${operation}.after`,
                 options.onHookError,
             )
+            return { notification: updated, changed: true, hooks }
         }
-        return changed
+        const row = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
+        if (!row) throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found' })
+        return { notification: await model.present(row), changed: false, hooks: { status: 'skipped', failed: [] } }
     }
-    const changed =
-        field === 'readAt'
-            ? await apply('setRead', { readAt: timestamp }, options.access?.setRead, options.hooks?.setRead)
-            : await apply(
-                  'setArchived',
-                  { archivedAt: timestamp },
-                  options.access?.setArchived,
-                  options.hooks?.setArchived,
-              )
-    if (changed > 0 && updated) return { notification: updated, changed: true, hooks }
-    if ((previous[field] !== null) === value) return { notification: record, changed: false, hooks }
-    const row = await ctx.adapter.findOne<StoredNotification>({ model: 'notification', where })
-    if (!row) throw new APIError('NOT_FOUND', { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found' })
-    return { notification: await model.present(row), changed: false, hooks }
+    return field === 'readAt'
+        ? apply('setRead', { readAt: timestamp }, options.access?.setRead, options.hooks?.setRead)
+        : apply('setArchived', { archivedAt: timestamp }, options.access?.setArchived, options.hooks?.setArchived)
 }
 export async function deleteRecord<TContext, F extends NotificationFields, K extends NotificationTypes>(
     ctx: NotificationContext,

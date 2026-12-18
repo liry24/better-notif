@@ -97,6 +97,20 @@ function sessionActor(ctx: {
     return { session: ctx.context.session, headers: new Headers(ctx.headers) }
 }
 
+type TypedFilterSchema<F extends NotificationFields, K extends NotificationTypes> = z.ZodObject<
+    Omit<(typeof notificationFilterSchema)['shape'], 'fields'> & {
+        fields: z.ZodOptional<z.ZodType<NotificationFieldFilters<NotificationFieldsOf<F, K>>>>
+    },
+    typeof notificationFilterSchema extends z.ZodObject<z.core.$ZodShape, infer C> ? C : never
+>
+
+type TypedTargetSchema<F extends NotificationFields, K extends NotificationTypes> = z.ZodObject<
+    Omit<(typeof userTargetSchema)['shape'], 'filter'> & {
+        filter: z.ZodOptional<TypedFilterSchema<F, K>>
+    },
+    typeof userTargetSchema extends z.ZodObject<z.core.$ZodShape, infer C> ? C : never
+>
+
 export function notification<
     TContext = undefined,
     const F extends NotificationFields = {},
@@ -107,11 +121,8 @@ export function notification<
         fields: z.custom<NotificationFieldFilters<NotificationFieldsOf<F, K>>>().optional(),
     })
     const countQuerySchema = querySchema.omit({ cursor: true, limit: true, read: true }).optional()
-    const targetSchema = userTargetSchema.extend({
-        filter: notificationFilterSchema
-            .extend({ fields: z.custom<NotificationFieldFilters<NotificationFieldsOf<F, K>>>().optional() })
-            .optional(),
-    })
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Refines filter.fields statically while preserving userTargetSchema validation at runtime.
+    const targetSchema = userTargetSchema as unknown as TypedTargetSchema<F, K>
     const withList = async <R extends object>(
         ctx: NotificationContext,
         userId: string,
@@ -172,10 +183,15 @@ export function notification<
                     metadata: { noStore: true },
                 },
                 async (ctx) =>
-                    deleteRecord(ctx.context, options, model, ctx.context.session.user.id, ctx.body.id, [], {
-                        session: ctx.context.session,
-                        headers: new Headers(ctx.headers),
-                    }),
+                    deleteRecord(
+                        ctx.context,
+                        options,
+                        model,
+                        ctx.context.session.user.id,
+                        ctx.body.id,
+                        [],
+                        sessionActor(ctx),
+                    ),
             ),
             deleteNotifications: createAuthEndpoint(
                 '/notification/delete-many',

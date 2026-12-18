@@ -35,9 +35,7 @@ function isCompatiblePath(target: unknown, path: readonly string[], index = 0): 
     if (index === path.length) return target === null || isDate(target)
     const key = path[index]!
     if (key === '*') return Array.isArray(target) && target.every((item) => isCompatiblePath(item, path, index + 1))
-    if (!record(target)) return false
-    if (!Object.hasOwn(target, key)) return true
-    return isCompatiblePath(target[key], path, index + 1)
+    return record(target) && (!Object.hasOwn(target, key) || isCompatiblePath(target[key], path, index + 1))
 }
 
 export function notificationDatePaths(value: unknown): string[][] {
@@ -116,7 +114,6 @@ export function decodeNotificationDates(header: string | null): string[][] {
     const metadata: unknown = JSON.parse(header)
     if (
         !record(metadata) ||
-        Array.isArray(metadata) ||
         metadata.v !== 1 ||
         !Array.isArray(metadata.paths) ||
         Object.keys(metadata).some((key) => key !== 'v' && key !== 'paths')
@@ -139,30 +136,10 @@ export function decodeNotificationDates(header: string | null): string[][] {
 
 export function parseNotificationTransport(text: string, paths: readonly (readonly string[])[]): unknown {
     if (paths.length > notificationDatePathLimit) throw new TypeError('Invalid notification date path')
-    let data: unknown = JSON.parse(text)
-    const targets: { parent: Record<string, unknown> | undefined; key: string | undefined; date: Date }[] = []
+    const data: unknown = JSON.parse(text)
+    const targets: { parent: object; key: string; date: Date }[] = []
     const seen = new Set<string>()
-    function visit(
-        value: unknown,
-        path: readonly string[],
-        resolved: string[],
-        parent?: Record<string, unknown>,
-        nullable = false,
-    ) {
-        const key = path[0]
-        if (key !== undefined) {
-            if (key === '*') {
-                if (!record(value) || !Array.isArray(value)) throw new TypeError('Invalid notification date path')
-                for (const [index, child] of value.entries())
-                    visit(child, path.slice(1), [...resolved, String(index)], value, true)
-                return
-            }
-            if (nullable && record(value) && !Object.hasOwn(value, key)) return
-            if (!record(value) || !Object.hasOwn(value, key) || (Array.isArray(value) && !/^(0|[1-9]\d*)$/u.test(key)))
-                throw new TypeError('Invalid notification date path')
-            visit(value[key], path.slice(1), [...resolved, key], value, nullable)
-            return
-        }
+    function collectLeaf(value: unknown, parent: object, key: string, resolved: readonly string[], nullable: boolean) {
         const identity = JSON.stringify(resolved)
         if (seen.has(identity)) throw new TypeError('Invalid notification date path')
         seen.add(identity)
@@ -171,20 +148,46 @@ export function parseNotificationTransport(text: string, paths: readonly (readon
         const date = new Date(value)
         if (!Number.isFinite(date.getTime()) || date.toISOString() !== value)
             throw new TypeError('Invalid notification date value')
-        targets.push({ parent, key: resolved.at(-1), date })
+        targets.push({ parent, key, date })
+    }
+    function visit(
+        container: unknown,
+        path: readonly string[],
+        index: number,
+        resolved: readonly string[],
+        nullable = false,
+    ) {
+        const key = path[index]!
+        const atLeaf = index + 1 === path.length
+        if (key === '*') {
+            if (!Array.isArray(container)) throw new TypeError('Invalid notification date path')
+            for (const [itemIndex, child] of container.entries()) {
+                const itemKey = String(itemIndex)
+                const nextResolved = [...resolved, itemKey]
+                if (atLeaf) collectLeaf(child, container, itemKey, nextResolved, true)
+                else visit(child, path, index + 1, nextResolved, true)
+            }
+            return
+        }
+        if (nullable && record(container) && !Object.hasOwn(container, key)) return
+        if (
+            !record(container) ||
+            !Object.hasOwn(container, key) ||
+            (Array.isArray(container) && !/^(0|[1-9]\d*)$/u.test(key))
+        )
+            throw new TypeError('Invalid notification date path')
+        const nextResolved = [...resolved, key]
+        if (atLeaf) collectLeaf(container[key], container, key, nextResolved, nullable)
+        else visit(container[key], path, index + 1, nextResolved, nullable)
     }
     for (const path of paths) {
         if (path.length === 0 || path.length > notificationDateDepthLimit || !path.every(safeKey))
             throw new TypeError('Invalid notification date path')
         const count = targets.length
-        visit(data, path, [])
+        visit(data, path, 0, [])
         if (targets.length === count) throw new TypeError('Notification date path has no dates')
     }
     // Validate every path before applying any conversion.
-    for (const { parent, key, date } of targets) {
-        if (parent && key !== undefined)
-            Object.defineProperty(parent, key, { value: date, enumerable: true, configurable: true, writable: true })
-        else data = date
-    }
+    for (const { parent, key, date } of targets) Reflect.set(parent, key, date)
     return data
 }
