@@ -1,4 +1,3 @@
-import { oracleProperty } from '@tanstack/oracles'
 /*
 This oracle owns core schema definitions (`packages/better-notif/src/schema.ts`), notification field modeling,
 validation, JSON normalization, presentation, filter/scope compilation (`packages/better-notif/src/fields.ts`), and
@@ -32,6 +31,9 @@ All models compute expected outcomes solely from discriminated history parameter
 Limits: Uses synchronous/async Standard Schema Zod and synthetic adapters in memory; database execution against SQLite
 is covered in `test/integration/schemas.test.ts` and `test/integration/presets.test.ts`.
 */
+import { createHash } from 'node:crypto'
+
+import { oracleProperty } from '@tanstack/oracles'
 import * as z from 'zod'
 
 import { allowAllScope, createNotificationModel, scopeIn } from '../../packages/better-notif/src/fields'
@@ -160,6 +162,15 @@ class CustomJsonBox {
 }
 
 class CustomJsonSubArray extends Array<unknown> {}
+
+const EXACT_ARR = Array.from({ length: 9999 }, () => 1)
+const OVER_ARR = Array.from({ length: 10_000 }, () => 1)
+const NESTED_EXACT = [Array.from({ length: 4999 }, () => 1), Array.from({ length: 4998 }, () => 1)]
+const NESTED_OVER = [Array.from({ length: 4999 }, () => 1), Array.from({ length: 4999 }, () => 1)]
+const OBJ_EXACT = Object.fromEntries(Array.from({ length: 9999 }, (_, i) => [`k${i}`, 1]))
+const OBJ_OVER = Object.fromEntries(Array.from({ length: 10_000 }, (_, i) => [`k${i}`, 1]))
+const UNDEF_EXACT = { a: Array.from({ length: 9997 }, () => 1), u1: undefined }
+const UNDEF_OVER = { a: Array.from({ length: 9998 }, () => 1), u1: undefined }
 
 const SCHEMA_STATES = ['valid-parsed', 'rejected', 'table-checked'] as const
 type SchemaState = (typeof SCHEMA_STATES)[number]
@@ -486,6 +497,7 @@ type FieldsOp =
               | 'bad-val-type'
               | 'bad-undef-val'
               | 'over-2048'
+              | 'all-bad'
       }
     | {
           readonly op: 'scope-where'
@@ -506,6 +518,7 @@ type FieldsOp =
               | 'missing-value'
               | 'undef-value'
               | 'null-order-op'
+              | 'all-bad'
       }
 
 const fieldsOpArb: Arbitrary<FieldsOp> = weighted(
@@ -614,6 +627,7 @@ const fieldsOpArb: Arbitrary<FieldsOp> = weighted(
                 | 'bad-val-type'
                 | 'bad-undef-val'
                 | 'over-2048'
+                | 'all-bad'
             >(
                 'empty',
                 'json-str-valid',
@@ -626,6 +640,7 @@ const fieldsOpArb: Arbitrary<FieldsOp> = weighted(
                 'bad-val-type',
                 'bad-undef-val',
                 'over-2048',
+                'all-bad',
             ),
         }),
     ],
@@ -650,6 +665,7 @@ const fieldsOpArb: Arbitrary<FieldsOp> = weighted(
                 | 'missing-value'
                 | 'undef-value'
                 | 'null-order-op'
+                | 'all-bad'
             >(
                 'valid-all',
                 'bad-shape',
@@ -667,6 +683,7 @@ const fieldsOpArb: Arbitrary<FieldsOp> = weighted(
                 'missing-value',
                 'undef-value',
                 'null-order-op',
+                'all-bad',
             ),
         }),
     ],
@@ -753,6 +770,7 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                         diffStorageObjVsNull: true,
                         diffStorageBoolVsObj: true,
                         diffStorageObjVsBool: true,
+                        diffStorageSameLenDiffKey: true,
                         sharedNestedValid: true,
                         diffEnumLen: true,
                         diffEnumElem: true,
@@ -776,6 +794,9 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                         schemaOverrideCollision: true,
                         baseOverrideColConflict: true,
                         baseOverrideColLowerCase: true,
+                        baseOverridePairCaseOnly: true,
+                        customColRenamedBaseLower: true,
+                        customColRenamedBaseSnake: true,
                         baseOverrideColId: true,
                         badFieldsNotObj: true,
                         badFieldsNull: true,
@@ -785,16 +806,22 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                         emptyOverrideOk: true,
                         badOverrideStr: true,
                         badOverrideArr: true,
+                        badOverrideNull: true,
+                        badOverrideNum: true,
                         badOverrideExtraKey: true,
                         badOverrideNonStr: true,
                         badOverrideBadIdent: true,
                         nonInputReqNoDefault: true,
                         typeNonInputReqNoDefault: true,
                         inputFalseWithDefaultOk: true,
+                        inputTrueAllowed: true,
+                        nonInputOptionalOk: true,
                         badModelName: true,
                         nonFilterableJson: true,
                         nonFilterableTransform: true,
                         nonFilterableHidden: true,
+                        nonFilterableMissing: true,
+                        nonFilterableProto: true,
                         customSchemaModelName: 'custom_notifications',
                         customFieldsMeta: {
                             readAtFieldName: 'read_at_col',
@@ -851,7 +878,8 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                         },
                     ],
                 ]
-            if (h.mode === 'json-out-nonstring') return [['tx', { returned: { customObj: 9 } }]]
+            if (h.mode === 'json-out-nonstring')
+                return [['tx', { returned: { customObj: 9 }, arrJsonStrOut: ['{"k":1}'] }]]
             if (h.mode === 'json-out-bad') return [['tx', { returned: '{broken' }]]
             return [
                 [
@@ -869,16 +897,26 @@ function modelFields(h: FieldsOp): readonly Entry[] {
         }
         case 'prepare': {
             if (h.mode === 'valid-shared-hash') {
+                const exactHash = createHash('sha256')
+                    .update(
+                        '{"optVal":null,"payload":{"a":[1,2],"b":{"x":1,"y":2},"z":3},"title":"Hi","txPayload":{"custom":true},"type":"alert"}',
+                    )
+                    .digest('hex')
                 return [
                     [
                         'prep',
                         {
+                            exactHash,
                             sameHash: true,
                             diffValHash: true,
+                            arrVsObjHashDiff: true,
+                            optTagVal: 'def-1',
                             cloned: true,
                             secretVal: null,
                             otherTypeFieldNull: true,
                             optNullCalls: 0,
+                            optValTrimmed: 'opt-ok',
+                            optNonNullCalls: 1,
                             txOk: true,
                         },
                     ],
@@ -989,6 +1027,8 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                             objOverThrew: 'APIError',
                             undefExactOk: true,
                             undefBudgetOverThrew: 'APIError',
+                            overArrSkippedOwnKeys: true,
+                            proxyOverThrew: 'APIError',
                         },
                     ],
                 ]
@@ -1023,7 +1063,20 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                 ]
             }
             if (h.mode === 'array-fields') {
-                return [['prep', { strOk: true, badStrThrew: true, badNumThrew: true, badNumNanThrew: true }]]
+                return [
+                    [
+                        'prep',
+                        {
+                            strOk: true,
+                            badStrThrew: true,
+                            badNumThrew: true,
+                            badNumNanThrew: true,
+                            badStrArrExtraThrew: true,
+                            badNumArrExtraThrew: true,
+                            badNumObjCode: 'NOTIFICATION_INVALID_FIELDS',
+                        },
+                    ],
+                ]
             }
             return [
                 [
@@ -1034,6 +1087,7 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                         badEnumThrew: true,
                         invalidDateThrew: true,
                         unsupportedTypeThrew: true,
+                        unsupportedNumArrThrew: true,
                     },
                 ],
             ]
@@ -1060,7 +1114,21 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                     ],
                 ]
             }
-            if (h.mode === 'unregistered-type' || h.mode === 'missing-required') {
+            if (h.mode === 'unregistered-type') {
+                return [
+                    [
+                        'present',
+                        {
+                            schemaStatus: 'legacy',
+                            resType: 'old_kind',
+                            badTypeStatus: 'legacy',
+                            badHasType: true,
+                            badType: '',
+                        },
+                    ],
+                ]
+            }
+            if (h.mode === 'missing-required') {
                 return [['present', { schemaStatus: 'legacy', badTypeStatus: 'legacy' }]]
             }
             if (h.mode === 'bad-types-and-date') {
@@ -1073,6 +1141,8 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                             badStrDateLegacy: 'legacy',
                             badStrDateNull: true,
                             badMetaLegacy: 'legacy',
+                            wrongTitleLegacy: 'legacy',
+                            wrongTitlePreserved: true,
                         },
                     ],
                 ]
@@ -1086,6 +1156,7 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                             dateOkStatus: 'current',
                             badDateLegacy: 'legacy',
                             badProtoLegacy: 'legacy',
+                            overNodesLegacy: 'legacy',
                         },
                     ],
                 ]
@@ -1113,6 +1184,7 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                             reqNullLegacy: 'legacy',
                             reqRowNullLegacy: 'legacy',
                             badDateLegacy: 'legacy',
+                            badDateNull: true,
                             badArrOutLegacy: 'legacy',
                             badArrOutNull: true,
                         },
@@ -1156,7 +1228,10 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                 return [['filter', { count: 16, tagLen: 2048, hasNum: true, hasBool: true, hasDate: true }]]
             }
             const messages: Record<
-                Exclude<Extract<FieldsOp, { op: 'filter-where' }>['mode'], 'empty' | 'json-str-valid' | 'valid-bounds'>,
+                Exclude<
+                    Extract<FieldsOp, { op: 'filter-where' }>['mode'],
+                    'empty' | 'json-str-valid' | 'valid-bounds' | 'all-bad'
+                >,
                 string
             > = {
                 'str-oversized': 'Notification field filters are too large',
@@ -1167,6 +1242,31 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                 'bad-val-type': 'Invalid notification filter value: tag',
                 'bad-undef-val': 'Invalid notification filter value: tag',
                 'over-2048': 'Invalid notification filter value: tag',
+            }
+            if (h.mode === 'all-bad') {
+                const allMessages: ReadonlyArray<readonly [string, string]> = [
+                    ...Object.entries(messages),
+                    ['null-input', 'Expected notification field filters'],
+                    ['num-input', 'Expected notification field filters'],
+                    ['unknown-field', 'Notification field is not filterable: missing'],
+                    ['proto-field', 'Notification field is not filterable: toString'],
+                ]
+                return [
+                    [
+                        'filter',
+                        Object.fromEntries(
+                            allMessages.map(([k, message]) => [
+                                k,
+                                {
+                                    threw: 'APIError',
+                                    statusCode: 400,
+                                    code: 'NOTIFICATION_INVALID_FIELDS',
+                                    message,
+                                },
+                            ]),
+                        ),
+                    ],
+                ]
             }
             const mode = h.mode
             return [
@@ -1201,17 +1301,44 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                     ],
                 ]
             }
-            return [
-                [
-                    'scope',
-                    {
-                        threw: 'APIError',
-                        statusCode: 403,
-                        code: 'NOTIFICATION_ACCESS_DENIED',
-                        message: 'Invalid notification list access scope',
-                    },
-                ],
-            ]
+            const denied = {
+                threw: 'APIError',
+                statusCode: 403,
+                code: 'NOTIFICATION_ACCESS_DENIED',
+                message: 'Invalid notification list access scope',
+            }
+            if (h.mode === 'all-bad') {
+                const badScopeKeys = [
+                    'bad-shape',
+                    'bad-shape-arr',
+                    'too-many-terms',
+                    'bad-term',
+                    'bad-term-arr',
+                    'bad-field-or-op',
+                    'transformed-field',
+                    'in-invalid',
+                    'in-empty',
+                    'in-over',
+                    'in-nonarr',
+                    'json-field',
+                    'missing-value',
+                    'undef-value',
+                    'null-order-op',
+                    'null-scope',
+                    'num-scope',
+                    'nope-where',
+                    'term-null',
+                    'term-num',
+                    'field-num',
+                    'field-unknown',
+                    'field-proto',
+                    'op-num',
+                    'in-null-elem',
+                    'in-num-elem',
+                ] as const
+                return [['scope', Object.fromEntries(badScopeKeys.map((k) => [k, denied]))]]
+            }
+            return [['scope', denied]]
         }
         default: {
             const neverOp: never = h
@@ -1260,6 +1387,16 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                 build: () => ({ op: 'prepare', mode: 'json-node-boundary' }),
             },
             {
+                name: 'prep-arrays',
+                enters: ['prepared-rejected'],
+                build: () => ({ op: 'prepare', mode: 'array-fields' }),
+            },
+            {
+                name: 'prep-primitives',
+                enters: ['prepared-ok'],
+                build: () => ({ op: 'prepare', mode: 'enum-boolean-number-date' }),
+            },
+            {
                 name: 'present-cur',
                 enters: ['presented-current'],
                 build: () => ({ op: 'present', mode: 'current-valid' }),
@@ -1277,10 +1414,10 @@ oracleProperty<FieldsOp, readonly Entry[]>({
             {
                 name: 'filter-bad',
                 enters: ['filter-rejected'],
-                build: () => ({ op: 'filter-where', mode: 'str-oversized' }),
+                build: () => ({ op: 'filter-where', mode: 'all-bad' }),
             },
             { name: 'scope-ok', enters: ['scope-compiled'], build: () => ({ op: 'scope-where', mode: 'valid-all' }) },
-            { name: 'scope-bad', enters: ['scope-denied'], build: () => ({ op: 'scope-where', mode: 'in-invalid' }) },
+            { name: 'scope-bad', enters: ['scope-denied'], build: () => ({ op: 'scope-where', mode: 'all-bad' }) },
         ],
     },
     reached: reachFields,
@@ -1301,11 +1438,12 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                 const customModel = createNotificationModel(
                     {
                         teamTag: { type: 'string', required: false },
+                        prio: { type: ['low', 'high'], required: false },
                         sysRet: { type: 'string', input: false, defaultValue: 'v', returned: false },
                     },
                     { alert: { fields: { count: { type: 'number', required: true } } } },
                     { modelName: 'custom_notifications', fields: { readAt: { fieldName: 'read_at_col' } } },
-                    ['teamTag'],
+                    ['teamTag', 'prio'],
                 )
                 const reqSharedModel = createNotificationModel({ title: { type: 'string' } }, undefined)
                 observe('matrix', {
@@ -1368,6 +1506,14 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                             createNotificationModel(undefined, {
                                 a: { fields: { x: { type: 'string', index: {} as never } } },
                                 b: { fields: { x: { type: 'string', index: true } } },
+                            }),
+                        'Conflicting notification storage definitions:',
+                    ),
+                    diffStorageSameLenDiffKey: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, {
+                                a: { fields: { x: { type: 'string', index: true } } },
+                                b: { fields: { x: { type: 'string', unique: true } } },
                             }),
                         'Conflicting notification storage definitions:',
                     ),
@@ -1475,6 +1621,27 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                             }),
                         'Conflicting notification column:',
                     ),
+                    baseOverridePairCaseOnly: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, undefined, {
+                                fields: { readAt: { fieldName: 'myCol' }, archivedAt: { fieldName: 'mycol' } },
+                            }),
+                        'Conflicting notification column:',
+                    ),
+                    customColRenamedBaseLower: throwsMsg(
+                        () =>
+                            createNotificationModel({ tag: { type: 'string', fieldName: 'readat' } }, undefined, {
+                                fields: { readAt: { fieldName: 'read_at_col' } },
+                            }),
+                        'Conflicting notification column:',
+                    ),
+                    customColRenamedBaseSnake: throwsMsg(
+                        () =>
+                            createNotificationModel({ tag: { type: 'string', fieldName: 'read_at' } }, undefined, {
+                                fields: { readAt: { fieldName: 'read_at_col' } },
+                            }),
+                        'Conflicting notification column:',
+                    ),
                     baseOverrideColId: throwsErr(() =>
                         createNotificationModel(undefined, undefined, { fields: { readAt: { fieldName: 'id' } } }),
                     ),
@@ -1500,11 +1667,21 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     emptyOverrideOk: !throwsErr(() =>
                         createNotificationModel(undefined, undefined, { fields: { readAt: {} } }),
                     ),
-                    badOverrideStr: throwsErr(() =>
-                        createNotificationModel(undefined, undefined, { fields: { readAt: 'bad' } } as never),
+                    badOverrideStr: throwsMsg(
+                        () => createNotificationModel(undefined, undefined, { fields: { readAt: 'bad' } } as never),
+                        'Invalid notification schema field:',
                     ),
-                    badOverrideArr: throwsErr(() =>
-                        createNotificationModel(undefined, undefined, { fields: { readAt: [] } } as never),
+                    badOverrideArr: throwsMsg(
+                        () => createNotificationModel(undefined, undefined, { fields: { readAt: [] } } as never),
+                        'Invalid notification schema field:',
+                    ),
+                    badOverrideNull: throwsMsg(
+                        () => createNotificationModel(undefined, undefined, { fields: { readAt: null } } as never),
+                        'Invalid notification schema field:',
+                    ),
+                    badOverrideNum: throwsMsg(
+                        () => createNotificationModel(undefined, undefined, { fields: { readAt: 123 } } as never),
+                        'Invalid notification schema field:',
                     ),
                     badOverrideExtraKey: throwsErr(() =>
                         createNotificationModel(undefined, undefined, { fields: { readAt: { extra: 1 } } } as never),
@@ -1533,6 +1710,12 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                             undefined,
                         ),
                     ),
+                    inputTrueAllowed: !throwsErr(() =>
+                        createNotificationModel({ ok: { type: 'string', input: true, required: true } }, undefined),
+                    ),
+                    nonInputOptionalOk: !throwsErr(() =>
+                        createNotificationModel({ opt: { type: 'string', input: false, required: false } }, undefined),
+                    ),
                     badModelName: throwsErr(() => createNotificationModel(undefined, undefined, { modelName: 'User' })),
                     nonFilterableJson: throwsErr(() =>
                         createNotificationModel({ meta: { type: 'json' } }, undefined, undefined, [
@@ -1551,6 +1734,18 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         createNotificationModel({ meta: { type: 'string', returned: false } }, undefined, undefined, [
                             'meta',
                         ] as unknown as never[]),
+                    ),
+                    nonFilterableMissing: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, undefined, undefined, ['missing'] as unknown as never[]),
+                        'Notification field cannot be filtered:',
+                    ),
+                    nonFilterableProto: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, undefined, undefined, [
+                                'toString',
+                            ] as unknown as never[]),
+                        'Notification field cannot be filtered:',
                     ),
                     customSchemaModelName: customModel.schema.notification.modelName,
                     customFieldsMeta: {
@@ -1663,7 +1858,8 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                 }
                 if (h.mode === 'json-out-nonstring') {
                     const returned = await optJsonTx.output!({ customObj: 9 })
-                    observe('tx', { returned })
+                    const arrJsonStrOut = await optJsonTx.output!(['{"k":1}'])
+                    observe('tx', { returned, arrJsonStrOut })
                     return
                 }
                 if (h.mode === 'json-out-bad') {
@@ -1691,22 +1887,20 @@ oracleProperty<FieldsOp, readonly Entry[]>({
             if (h.op === 'prepare') {
                 let inputCalls = 0
                 let optValCalls = 0
+                let defSeq = 0
                 const spyValidator = z.string().transform((s) => {
                     inputCalls++
                     return s.trim()
                 })
-                const spyOptVal = z
-                    .string()
-                    .transform((s) => {
-                        optValCalls++
-                        return s
-                    })
-                    .nullable()
+                const spyOptVal = z.string().transform((s) => {
+                    optValCalls++
+                    return s.trim()
+                })
                 const m = createNotificationModel(
                     {
                         title: { type: 'string', validate: spyValidator },
                         optVal: { type: 'string', required: false, validate: spyOptVal },
-                        optTag: { type: 'string', required: false, defaultValue: () => 'def-tag' },
+                        optTag: { type: 'string', required: false, defaultValue: () => `def-${++defSeq}` },
                         sysVal: { type: 'string', input: false, defaultValue: 'auto' },
                         secret: { type: 'string', required: false, returned: false },
                     },
@@ -1763,15 +1957,35 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     const c = await m.prepare({
                         type: 'alert',
                         title: 'Other',
+                        optVal: null,
                         payload: { a: [1, 2], b: { x: 1, y: 2 }, z: 3 },
+                        txPayload: { custom: true },
+                    } as never)
+                    const d = await m.prepare({
+                        type: 'alert',
+                        title: ' Hi ',
+                        optVal: null,
+                        payload: { z: 3, a: { '0': 1, '1': 2 }, b: { x: 1, y: 2 } },
+                        txPayload: { custom: true },
+                    } as never)
+                    const optNullCalls = optValCalls
+                    const e = await m.prepare({
+                        type: 'alert',
+                        title: ' Hi ',
+                        optVal: '  opt-ok  ',
                     } as never)
                     observe('prep', {
+                        exactHash: a.contentHash,
                         sameHash: a.contentHash === b.contentHash,
                         diffValHash: a.contentHash !== c.contentHash,
+                        arrVsObjHashDiff: a.contentHash !== d.contentHash,
+                        optTagVal: a.content.optTag,
                         cloned: a.content !== (b.content as unknown),
                         secretVal: a.content.secret,
                         otherTypeFieldNull: Object.hasOwn(a.content, 'failing') && a.content.failing === null,
-                        optNullCalls: optValCalls,
+                        optNullCalls,
+                        optValTrimmed: e.content.optVal,
+                        optNonNullCalls: optValCalls,
                         txOk: (a.content.txPayload as { custom?: boolean } | undefined)?.custom === true,
                     })
                     return
@@ -1832,29 +2046,31 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     return
                 }
                 if (h.mode === 'json-node-boundary') {
-                    const exactArr = Array.from({ length: 9999 }, () => 1)
-                    const overArr = Array.from({ length: 10_000 }, () => 1)
-                    const nestedExact = [Array.from({ length: 4999 }, () => 1), Array.from({ length: 4998 }, () => 1)]
-                    const nestedOver = [Array.from({ length: 4999 }, () => 1), Array.from({ length: 4999 }, () => 1)]
-                    const objExact = Object.fromEntries(Array.from({ length: 9999 }, (_, i) => [`k${i}`, 1]))
-                    const objOver = Object.fromEntries(Array.from({ length: 10_000 }, (_, i) => [`k${i}`, 1]))
-                    const undefExact = { a: Array.from({ length: 9997 }, () => 1), u1: undefined }
-                    const undefOver = { a: Array.from({ length: 9998 }, () => 1), u1: undefined }
-                    const ok = await m.prepare({ type: 'alert', title: 'x', payload: exactArr } as never)
+                    const ok = await m.prepare({ type: 'alert', title: 'x', payload: EXACT_ARR } as never)
                     const over = await settled(() =>
-                        m.prepare({ type: 'alert', title: 'x', payload: overArr } as never),
+                        m.prepare({ type: 'alert', title: 'x', payload: OVER_ARR } as never),
                     )
-                    const nestedOk = await m.prepare({ type: 'alert', title: 'x', payload: nestedExact } as never)
+                    const nestedOk = await m.prepare({ type: 'alert', title: 'x', payload: NESTED_EXACT } as never)
                     const nestedFail = await settled(() =>
-                        m.prepare({ type: 'alert', title: 'x', payload: nestedOver } as never),
+                        m.prepare({ type: 'alert', title: 'x', payload: NESTED_OVER } as never),
                     )
-                    const objOk = await m.prepare({ type: 'alert', title: 'x', payload: objExact } as never)
+                    const objOk = await m.prepare({ type: 'alert', title: 'x', payload: OBJ_EXACT } as never)
                     const objFail = await settled(() =>
-                        m.prepare({ type: 'alert', title: 'x', payload: objOver } as never),
+                        m.prepare({ type: 'alert', title: 'x', payload: OBJ_OVER } as never),
                     )
-                    const uOk = await m.prepare({ type: 'alert', title: 'x', payload: undefExact } as never)
+                    const uOk = await m.prepare({ type: 'alert', title: 'x', payload: UNDEF_EXACT } as never)
                     const uFail = await settled(() =>
-                        m.prepare({ type: 'alert', title: 'x', payload: undefOver } as never),
+                        m.prepare({ type: 'alert', title: 'x', payload: UNDEF_OVER } as never),
+                    )
+                    let ownKeysCalled = false
+                    const proxyOverArr = new Proxy(OVER_ARR, {
+                        ownKeys(target) {
+                            ownKeysCalled = true
+                            return Reflect.ownKeys(target)
+                        },
+                    })
+                    const proxyOver = await settled(() =>
+                        m.prepare({ type: 'alert', title: 'x', payload: proxyOverArr } as never),
                     )
                     observe('prep', {
                         nodes10kOk: Boolean(ok.contentHash),
@@ -1865,6 +2081,8 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         objOverThrew: 'threw' in objFail ? objFail.threw : null,
                         undefExactOk: Boolean(uOk.contentHash),
                         undefBudgetOverThrew: 'threw' in uFail ? uFail.threw : null,
+                        overArrSkippedOwnKeys: !ownKeysCalled,
+                        proxyOverThrew: 'threw' in proxyOver ? proxyOver.threw : null,
                     })
                     return
                 }
@@ -1994,11 +2212,21 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     const badNumNan = await settled(() =>
                         m.prepare({ type: 'alert', title: 'x', nums: [Number.NaN] } as never),
                     )
+                    const badStrArrExtra = await settled(() =>
+                        m.prepare({ type: 'alert', title: 'x', tags: Object.assign(['a'], { extra: 1 }) } as never),
+                    )
+                    const badNumArrExtra = await settled(() =>
+                        m.prepare({ type: 'alert', title: 'x', nums: Object.assign([1], { extra: 1 }) } as never),
+                    )
+                    const badNumObj = await settled(() => m.prepare({ type: 'alert', title: 'x', nums: {} } as never))
                     observe('prep', {
                         strOk: Boolean(ok.contentHash),
                         badStrThrew: 'threw' in badStr,
                         badNumThrew: 'threw' in badNum,
                         badNumNanThrew: 'threw' in badNumNan,
+                        badStrArrExtraThrew: 'threw' in badStrArrExtra,
+                        badNumArrExtraThrew: 'threw' in badNumArrExtra,
+                        badNumObjCode: (badNumObj as { code?: string }).code ?? null,
                     })
                     return
                 }
@@ -2022,12 +2250,18 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     undefined,
                 )
                 const unsupportedRes = await settled(() => weirdModel.prepare({ type: 'alert', weird: 'non-null' }))
+                const unsupportedNumArr = await settled(() =>
+                    weirdModel.prepare({ type: 'alert', weird: [1, 2] } as never),
+                )
                 observe('prep', {
                     ok: Boolean(ok.contentHash),
                     nanNumThrew: 'threw' in nanNum,
                     badEnumThrew: 'threw' in badEnum,
                     invalidDateThrew: 'threw' in invalidDate,
                     unsupportedTypeThrew: 'threw' in unsupportedRes,
+                    unsupportedNumArrThrew:
+                        'threw' in unsupportedNumArr &&
+                        (unsupportedNumArr as { code?: string }).code === 'NOTIFICATION_INVALID_FIELDS',
                 })
                 return
             }
@@ -2132,7 +2366,13 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                 if (h.mode === 'unregistered-type') {
                     const res = await m.present({ ...baseRow, type: 'old_kind' } as never)
                     const bad = await m.present({ ...baseRow, type: 123 } as never)
-                    observe('present', { schemaStatus: res.schemaStatus, badTypeStatus: bad.schemaStatus })
+                    observe('present', {
+                        schemaStatus: res.schemaStatus,
+                        resType: res.type,
+                        badTypeStatus: bad.schemaStatus,
+                        badHasType: Object.hasOwn(bad, 'type'),
+                        badType: bad.type,
+                    })
                     return
                 }
                 if (h.mode === 'missing-required') {
@@ -2144,6 +2384,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     const res = await m.present({ ...baseRow, due: new Date(Number.NaN) } as never)
                     const resStrDate = await m.present({ ...baseRow, due: 'not-a-date' } as never)
                     const resBadMeta = await m.present({ ...baseRow, meta: 'not-container' } as never)
+                    const resWrongTitle = await m.present({ ...baseRow, title: 123 } as never)
                     const rec = res as unknown as Record<string, unknown>
                     const recStr = resStrDate as unknown as Record<string, unknown>
                     observe('present', {
@@ -2152,6 +2393,8 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         badStrDateLegacy: resStrDate.schemaStatus,
                         badStrDateNull: recStr.due === null,
                         badMetaLegacy: resBadMeta.schemaStatus,
+                        wrongTitleLegacy: resWrongTitle.schemaStatus,
+                        wrongTitlePreserved: Reflect.get(resWrongTitle, 'title') === 123,
                     })
                     return
                 }
@@ -2166,11 +2409,13 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         ...baseRow,
                         standaloneTx: Object.defineProperty({}, '__proto__', { value: 1, enumerable: true }),
                     } as never)
+                    const overNodes = await m.present({ ...baseRow, standaloneTx: OVER_ARR } as never)
                     observe('present', {
                         jsonOkStatus: jsonOk.schemaStatus,
                         dateOkStatus: dateOk.schemaStatus,
                         badDateLegacy: badDate.schemaStatus,
                         badProtoLegacy: badProto.schemaStatus,
+                        overNodesLegacy: overNodes.schemaStatus,
                     })
                     return
                 }
@@ -2200,7 +2445,13 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                                     required: true,
                                     validator: {
                                         output: {
-                                            '~standard': { version: 1, vendor: 't', validate: () => ({ value: null }) },
+                                            '~standard': {
+                                                version: 1,
+                                                vendor: 't',
+                                                validate: (v: unknown) => ({
+                                                    value: v === 'trigger-null' ? null : 'ok',
+                                                }),
+                                            },
                                         },
                                     },
                                 },
@@ -2262,7 +2513,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         id: 'n1',
                         userId: 'u1',
                         type: 'alert',
-                        reqNull: 'x',
+                        reqNull: 'trigger-null',
                         createdAt: new Date(),
                         readAt: null,
                         archivedAt: null,
@@ -2280,7 +2531,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         id: 'n1',
                         userId: 'u1',
                         type: 'alert',
-                        reqNull: 'x',
+                        reqNull: 'ok',
                         badDate: 'y',
                         createdAt: new Date(),
                         readAt: null,
@@ -2290,7 +2541,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         id: 'n1',
                         userId: 'u1',
                         type: 'alert',
-                        reqNull: 'x',
+                        reqNull: 'ok',
                         optBadJson: 'y',
                         createdAt: new Date(),
                         readAt: null,
@@ -2302,6 +2553,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         reqNullLegacy: rReqNull.schemaStatus,
                         reqRowNullLegacy: rReqRowNull.schemaStatus,
                         badDateLegacy: rBadDate.schemaStatus,
+                        badDateNull: (rBadDate as Record<string, unknown>).badDate === null,
                         badArrOutLegacy: rBadOutJson.schemaStatus,
                         badArrOutNull: (rBadOutJson as Record<string, unknown>).optBadJson === null,
                     })
@@ -2433,7 +2685,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                 const badInputs: Record<
                     Exclude<
                         Extract<FieldsOp, { op: 'filter-where' }>['mode'],
-                        'empty' | 'json-str-valid' | 'valid-bounds'
+                        'empty' | 'json-str-valid' | 'valid-bounds' | 'all-bad'
                     >,
                     unknown
                 > = {
@@ -2446,6 +2698,22 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     'bad-undef-val': { tag: undefined },
                     'over-2048': { tag: 'x'.repeat(2049) },
                 }
+                if (mode === 'all-bad') {
+                    const allBadInputs: Record<string, unknown> = {
+                        ...badInputs,
+                        'null-input': null,
+                        'num-input': 123,
+                        'unknown-field': { missing: 'x' },
+                        'proto-field': Object.defineProperty({}, 'toString', { value: 'x', enumerable: true }),
+                    }
+                    observe(
+                        'filter',
+                        Object.fromEntries(
+                            Object.entries(allBadInputs).map(([k, v]) => [k, outcome(() => qModel.filterWhere(v))]),
+                        ),
+                    )
+                    return
+                }
                 observe(
                     'filter',
                     outcome(() => qModel.filterWhere(badInputs[mode])),
@@ -2454,7 +2722,10 @@ oracleProperty<FieldsOp, readonly Entry[]>({
             }
 
             if (h.mode === 'valid-all') {
-                const extraTerms = Array.from({ length: 13 }, (_, i) => ({ field: 'id', value: `e${i}` }))
+                const extraTerms = [
+                    { field: 'type', operator: 'eq', value: null },
+                    ...Array.from({ length: 12 }, (_, i) => ({ field: 'id', value: `e${i}` })),
+                ]
                 const terms = qModel.scopeWhere({
                     where: [
                         { field: 'id', value: 'n1' },
@@ -2486,12 +2757,15 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                 return
             }
             const scopeMode = h.mode
-            const badScopes: Record<Exclude<Extract<FieldsOp, { op: 'scope-where' }>['mode'], 'valid-all'>, unknown> = {
+            const badScopes: Record<
+                Exclude<Extract<FieldsOp, { op: 'scope-where' }>['mode'], 'valid-all' | 'all-bad'>,
+                unknown
+            > = {
                 'bad-shape': { where: [], extra: 1 },
-                'bad-shape-arr': [],
+                'bad-shape-arr': Object.assign([], { where: [] }),
                 'too-many-terms': { where: Array.from({ length: 21 }, () => ({ field: 'id', value: '1' })) },
                 'bad-term': { where: [{ field: 'id', value: '1', bogus: true }] },
-                'bad-term-arr': { where: [[]] },
+                'bad-term-arr': { where: [Object.assign([], { field: 'id', operator: 'eq', value: '1' })] },
                 'bad-field-or-op': { where: [{ field: 'id', operator: 'contains', value: 'x' }] },
                 'transformed-field': { where: [{ field: 'txField', operator: 'eq', value: 'x' }] },
                 'in-invalid': { where: [{ field: 'boolFlag', operator: 'in', value: [true] }] },
@@ -2502,6 +2776,29 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                 'missing-value': { where: [{ field: 'id', operator: 'eq' }] },
                 'undef-value': { where: [{ field: 'id', operator: 'eq', value: undefined }] },
                 'null-order-op': { where: [{ field: 'createdAt', operator: 'lt', value: null }] },
+            }
+            if (scopeMode === 'all-bad') {
+                const allBadScopes: Record<string, unknown> = {
+                    ...badScopes,
+                    'null-scope': null,
+                    'num-scope': 123,
+                    'nope-where': { nope: [] },
+                    'term-null': { where: [null] },
+                    'term-num': { where: [123] },
+                    'field-num': { where: [{ field: 123, operator: 'eq', value: 'x' }] },
+                    'field-unknown': { where: [{ field: 'unknown', operator: 'eq', value: 'x' }] },
+                    'field-proto': { where: [{ field: 'toString', operator: 'eq', value: 'x' }] },
+                    'op-num': { where: [{ field: 'id', operator: 123, value: 'x' }] },
+                    'in-null-elem': { where: [{ field: 'tag', operator: 'in', value: [null] }] },
+                    'in-num-elem': { where: [{ field: 'tag', operator: 'in', value: [123] }] },
+                }
+                observe(
+                    'scope',
+                    Object.fromEntries(
+                        Object.entries(allBadScopes).map(([k, v]) => [k, outcome(() => qModel.scopeWhere(v))]),
+                    ),
+                )
+                return
             }
             observe(
                 'scope',
