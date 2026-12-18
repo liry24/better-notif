@@ -1,4 +1,5 @@
 function keep(..._values: unknown[]) {}
+import type { InferDBValueType } from '@better-auth/core/db'
 import { betterAuth } from 'better-auth'
 import { createAuthClient } from 'better-auth/client'
 import { createAuthClient as reactClient } from 'better-auth/react'
@@ -600,4 +601,131 @@ export async function typeExtractionAndUxContracts() {
         notification: { type: 'post', slug: 'hi', source: 'app' },
     })
     assertType<Equal<typeof summary, DrainSendSummary>>(true)
+
+    // Standalone transform: { input, output } inference without contravariance + undefined defaultValue check
+    const transformAuth = betterAuth({
+        plugins: [
+            notification({
+                fields: {
+                    narrowInputOnly: {
+                        type: 'string',
+                        transform: {
+                            input: (value: number) => String(value),
+                        },
+                    },
+                    standaloneBoth: {
+                        type: 'string',
+                        transform: {
+                            input: (value: number) => String(value),
+                            output: (value: string) => Number(value),
+                        },
+                    },
+                    jsonStringOutput: {
+                        type: 'json',
+                        transform: {
+                            output: (value: unknown) => JSON.stringify(value),
+                        },
+                    },
+                    dateStringOutput: {
+                        type: 'date',
+                        transform: {
+                            output: (value: unknown) => String(value),
+                        },
+                    },
+                    booleanNumericOutput: {
+                        type: 'boolean',
+                        transform: {
+                            output: (value: unknown): number => (value ? 1 : 0),
+                        },
+                    },
+                    asyncDateOutput: {
+                        type: 'date',
+                        transform: {
+                            output: async (value: unknown) => ({ raw: String(value) }),
+                        },
+                    },
+                    optionalTransformed: {
+                        type: 'string',
+                        required: false,
+                        transform: {
+                            input: (value: { code: number }) => String(value.code),
+                            output: (value: string) => Number(value),
+                        },
+                    },
+                    undefinedDefault: {
+                        type: 'string',
+                        defaultValue: undefined,
+                    },
+                },
+            }),
+        ],
+    })
+    const transformClient = createAuthClient({ plugins: [notificationClient<typeof transformAuth>()] })
+    const sentTransformed = await transformAuth.api.sendNotification({
+        body: {
+            recipients: ['u1'],
+            idempotencyKey: 'standalone',
+            notification: {
+                type: 'event',
+                narrowInputOnly: 123,
+                standaloneBoth: 456,
+                jsonStringOutput: { ok: true },
+                dateStringOutput: new Date(),
+                booleanNumericOutput: true,
+                asyncDateOutput: new Date(),
+                optionalTransformed: { code: 7 },
+                undefinedDefault: 'required',
+            },
+        },
+    })
+    const firstTransformed = sentTransformed.results[0]
+    if (firstTransformed?.status === 'created' && isCurrentNotification(firstTransformed.notification)) {
+        const rec = firstTransformed.notification
+        assertType<Equal<typeof rec.narrowInputOnly, string>>(true)
+        assertType<Equal<typeof rec.standaloneBoth, number>>(true)
+        assertType<Equal<typeof rec.jsonStringOutput, string | InferDBValueType<'json'>>>(true)
+        assertType<Equal<typeof rec.dateStringOutput, string | Date>>(true)
+        assertType<Equal<typeof rec.booleanNumericOutput, number | boolean>>(true)
+        assertType<Equal<typeof rec.asyncDateOutput, { raw: string }>>(true)
+        assertType<Equal<typeof rec.optionalTransformed, number | null>>(true)
+    }
+    const clientTransformed = await transformClient.notification.list({ query: {} })
+    const clientRec = clientTransformed.data?.notifications[0]
+    if (clientRec && clientIsCurrentNotification(clientRec)) {
+        assertType<Equal<typeof clientRec.standaloneBoth, number>>(true)
+        assertType<Equal<typeof clientRec.asyncDateOutput, { raw: string }>>(true)
+    }
+    await transformAuth.api.sendNotification({
+        body: {
+            recipients: ['u1'],
+            idempotencyKey: 'bad-narrow',
+            notification: {
+                type: 'event',
+                // @ts-expect-error -- narrowed transform.input rejects mismatched string type
+                narrowInputOnly: 'wrong-type',
+                standaloneBoth: 1,
+                jsonStringOutput: { ok: true },
+                dateStringOutput: new Date(),
+                booleanNumericOutput: true,
+                asyncDateOutput: new Date(),
+                undefinedDefault: 'present',
+            },
+        },
+    })
+    await transformAuth.api.sendNotification({
+        body: {
+            recipients: ['u1'],
+            idempotencyKey: 'missing-undef-default',
+            // @ts-expect-error -- { defaultValue: undefined } does not make required field optional
+            notification: {
+                type: 'event',
+                narrowInputOnly: 1,
+                standaloneBoth: 1,
+                jsonStringOutput: { ok: true },
+                dateStringOutput: new Date(),
+                booleanNumericOutput: true,
+                asyncDateOutput: new Date(),
+            },
+        },
+    })
 }

@@ -1,11 +1,11 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- Better Auth inference markers and its untyped client store require narrowing. */
 import type { BetterAuthClientPlugin, BetterAuthPlugin, ClientStore } from 'better-auth'
 import type { AuthQueryState } from 'better-auth/client'
-import { atom, onMount } from 'nanostores'
+import { atom, onMount, onSet } from 'nanostores'
 import type { WritableAtom } from 'nanostores'
 
 import { createNotificationQuery } from './client-query'
-import type { AuthStatus, NotificationQuery } from './client-query'
+import type { AuthStatus, NotificationQuery, SyncBeforeRefetch } from './client-query'
 import { notificationFetchPlugin } from './client-transport'
 import type { NotificationFields, NotificationTypes, NotificationFieldsOf } from './fields'
 import type { notification } from './index'
@@ -13,7 +13,13 @@ import type { NotificationListQuery } from './schema'
 
 export type { NotificationListQuery } from './schema'
 export { notificationDateHeader } from './transport'
-export type { NotificationInput, NotificationFields, NotificationFieldFilters, NotificationTypes } from './fields'
+export type {
+    NotificationInput,
+    NotificationFields,
+    NotificationFieldFilters,
+    NotificationFieldTransform,
+    NotificationTypes,
+} from './fields'
 export { isCurrentNotification, matchNotification } from './types'
 export type {
     CurrentNotification,
@@ -118,18 +124,38 @@ export function notificationClient<A extends AuthConstraint = DefaultAuth>(
             }
         },
         getActions($fetch, store) {
+            type SessionAtomState = AuthQueryState<{
+                user?: { id?: string | null } | null
+                session?: { id?: string | null } | null
+            }>
+
+            const authKeyOf = (state: SessionAtomState | undefined): string | null => {
+                const data = state?.data
+                if (!data?.user?.id) return null
+                const sessionId = data.session?.id
+                return `${data.user.id}\0${typeof sessionId === 'string' ? sessionId : ''}`
+            }
+
             const epoch = store.atoms.$notificationEpoch as WritableAtom<number>
             const signal = store.atoms.$notificationSignal as WritableAtom<boolean>
             const defaults = (store.atoms.$notificationDefault as WritableAtom<View>).get()
             const views = (store.atoms.$notificationViews as WritableAtom<Set<View>>).get()
-            const session = store.atoms.session as WritableAtom<AuthQueryState<{ user: { id: string } }>>
+            const session = store.atoms.session as WritableAtom<SessionAtomState | undefined>
             let signalMounted = false
             let refreshingSession = false
-            let userId: string | null | undefined
-            const authStatus = (): AuthStatus => {
+            let staleUnmountedSession = false
+            let cachedAuthKey: string | null | undefined
+            let lastSessionKey: string | null = null
+            let pendingSync: Promise<boolean> | undefined
+
+            const activeAuth = (): string | null | undefined => {
                 const state = session.value
-                if (!state || state.isPending || refreshingSession) return 'pending'
-                return state.data?.user?.id ? 'authenticated' : 'unauthenticated'
+                if (!state || state.isPending || refreshingSession || staleUnmountedSession) return undefined
+                return authKeyOf(state)
+            }
+            const authStatus = (): AuthStatus => {
+                const key = activeAuth()
+                return key === undefined ? 'pending' : key ? 'authenticated' : 'unauthenticated'
             }
             const reset = () => {
                 epoch.set(epoch.get() + 1)
@@ -139,39 +165,109 @@ export function notificationClient<A extends AuthConstraint = DefaultAuth>(
                 epoch.set(epoch.get() + 1)
                 for (const view of views) view.clear()
             }
-            defaults.bindAuth(authStatus)
+            const syncCachedAuth = (): void => {
+                const activeKey = activeAuth()
+                if (activeKey === undefined || activeKey === cachedAuthKey) return
+                const switched = cachedAuthKey !== undefined
+                cachedAuthKey = activeKey
+                if (activeKey === null) {
+                    if (lastSessionKey !== null) {
+                        lastSessionKey = null
+                        defaults.replace(defaultQuery)
+                    }
+                    if (switched) clear()
+                    return
+                }
+                if (lastSessionKey !== null && lastSessionKey !== activeKey) {
+                    defaults.replace(defaultQuery)
+                }
+                lastSessionKey = activeKey
+                if (switched) reset()
+            }
+            const syncBeforeRefetch: SyncBeforeRefetch = () => {
+                if (!staleUnmountedSession) {
+                    syncCachedAuth()
+                    return undefined
+                }
+                return (pendingSync ??= (async () => {
+                    try {
+                        await session.value?.refetch()
+                    } catch {
+                        // Fail closed if refreshing a stale unmounted session fails.
+                    } finally {
+                        pendingSync = undefined
+                    }
+                    syncCachedAuth()
+                    return !staleUnmountedSession
+                })())
+            }
+            defaults.bindAuth(authStatus, syncBeforeRefetch)
+            onSet(session, ({ newValue }) => {
+                if (!newValue || newValue.isPending || newValue.isRefetching || newValue.error) return
+                staleUnmountedSession = false
+                if (signalMounted) return
+                const nextKey = authKeyOf(newValue)
+                if (nextKey === null) {
+                    if (lastSessionKey !== null) {
+                        lastSessionKey = null
+                        defaults.replace(defaultQuery)
+                    }
+                    if (cachedAuthKey !== null) {
+                        cachedAuthKey = null
+                        clear()
+                    }
+                    return
+                }
+                if (lastSessionKey !== null && lastSessionKey !== nextKey) {
+                    lastSessionKey = nextKey
+                    defaults.replace(defaultQuery)
+                }
+                if (cachedAuthKey !== undefined && nextKey !== cachedAuthKey) {
+                    cachedAuthKey = undefined
+                    reset()
+                }
+            })
             onMount(signal, () => {
+                if (typeof window === 'undefined') return undefined
                 signalMounted = true
+                if (staleUnmountedSession) refreshingSession = true
                 const unsubscribe = session.subscribe((state) => {
-                    if (state.isPending || (refreshingSession && state.isRefetching)) return
+                    if (
+                        !state ||
+                        state.isPending ||
+                        staleUnmountedSession ||
+                        (refreshingSession && state.isRefetching)
+                    ) {
+                        return
+                    }
                     const wasRefreshing = refreshingSession
                     refreshingSession = false
-                    const next = state.data?.user.id ?? null
-                    if (next === null) {
-                        if (userId !== null || wasRefreshing) {
-                            if (userId !== undefined) defaults.replace(defaultQuery)
-                            userId = null
+                    const nextKey = authKeyOf(state)
+                    if (nextKey === null) {
+                        if (cachedAuthKey !== null || wasRefreshing) {
+                            if (lastSessionKey !== null) {
+                                lastSessionKey = null
+                                defaults.replace(defaultQuery)
+                            }
+                            cachedAuthKey = null
                             clear()
                         }
                         return
                     }
-                    if (userId === undefined) {
-                        userId = next
-                        if (wasRefreshing) reset()
-                        store.notify('$notificationSignal')
-                        return
-                    }
-                    if (next !== userId || wasRefreshing) {
-                        if (next !== userId) defaults.replace(defaultQuery)
-                        userId = next
-                        reset()
+                    if (nextKey !== cachedAuthKey || wasRefreshing) {
+                        const switched = cachedAuthKey !== undefined || wasRefreshing
+                        if (lastSessionKey !== null && lastSessionKey !== nextKey) {
+                            defaults.replace(defaultQuery)
+                        }
+                        lastSessionKey = nextKey
+                        cachedAuthKey = nextKey
+                        if (switched) reset()
                         store.notify('$notificationSignal')
                     }
                 })
                 return () => {
                     signalMounted = false
                     refreshingSession = false
-                    userId = undefined
                     unsubscribe()
                 }
             })
@@ -182,12 +278,18 @@ export function notificationClient<A extends AuthConstraint = DefaultAuth>(
                     return
                 }
                 if (signalMounted) refreshingSession = true
+                else staleUnmountedSession = true
+                cachedAuthKey = undefined
                 reset()
             })
             return {
                 notification: {
                     async refetch(nextQuery?: NotificationListQuery<NotificationFieldsOf<F, K>>) {
-                        if (nextQuery) defaults.replace(nextQuery)
+                        if (nextQuery) {
+                            const ready = syncBeforeRefetch()
+                            if (ready instanceof Promise && !(await ready)) return
+                            defaults.replace(nextQuery)
+                        }
                         await defaults.api.refetch()
                     },
                     createQuery(
@@ -202,6 +304,7 @@ export function notificationClient<A extends AuthConstraint = DefaultAuth>(
                                 views.delete(view)
                             },
                             authStatus,
+                            syncBeforeRefetch,
                         )
                         views.add(view)
                         return view.api

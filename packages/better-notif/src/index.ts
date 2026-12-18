@@ -36,6 +36,7 @@ export type {
     NotificationContent,
     NotificationFields,
     NotificationField,
+    NotificationFieldTransform,
     NotificationFieldsOf,
     NotificationChanges,
     NotificationTypes,
