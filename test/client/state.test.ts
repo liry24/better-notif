@@ -455,3 +455,163 @@ it('resumes fetching automatically when signing in after an unauthenticated moun
     await new Promise((resolve) => setTimeout(resolve, 40))
     expect(requests).toHaveLength(countBeforeSignOut)
 })
+
+it('settles unmounted refetch, view.refetch, view.nextPage, and atom.refetch in a single request under latency', async () => {
+    const app = await setup()
+    cleanups.push(app.close)
+    const user = await app.user()
+    for (const key of ['u-1', 'u-2']) {
+        await app.auth.api.sendNotification({
+            body: { recipients: [user.id], idempotencyKey: key, notification: content },
+        })
+    }
+    const cookie = user.headers.get('cookie') ?? ''
+
+    const makeDelayedClient = () => {
+        const listRequests: (string | null)[] = []
+        const countRequests: (string | null)[] = []
+        const customFetchImpl: typeof fetch = async (input, init) => {
+            const request = new Request(input, init)
+            request.headers.set('origin', 'http://localhost:3000')
+            request.headers.set('cookie', cookie)
+            const url = new URL(request.url)
+            if (url.pathname.endsWith('/notification/list')) {
+                listRequests.push(url.searchParams.get('cursor'))
+                await new Promise((resolve) => setTimeout(resolve, 15))
+            } else if (url.pathname.endsWith('/notification/unread-count')) {
+                countRequests.push(url.searchParams.get('type'))
+                await new Promise((resolve) => setTimeout(resolve, 15))
+            }
+            return app.auth.handler(request)
+        }
+        const client = createAuthClient({
+            baseURL: 'http://localhost:3000',
+            plugins: [notificationClient()],
+            fetchOptions: { customFetchImpl, retry: 0 },
+            sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+        })
+        return { client, listRequests, countRequests }
+    }
+
+    const actionCase = makeDelayedClient()
+    await actionCase.client.notification.refetch()
+    expect(actionCase.listRequests).toHaveLength(1)
+    expect(actionCase.countRequests).toHaveLength(1)
+    expect(actionCase.client.useNotifications.get().data?.notifications).toHaveLength(2)
+    expect(actionCase.client.useUnreadNotificationCount.get().data?.count).toBe(2)
+
+    const atomCase = makeDelayedClient()
+    await atomCase.client.useNotifications.get().refetch()
+    expect(atomCase.listRequests).toHaveLength(1)
+    expect(atomCase.client.useNotifications.get().data?.notifications).toHaveLength(2)
+    expect(atomCase.client.useNotifications.get().isPending).toBe(false)
+    expect(atomCase.client.useNotifications.get().isRefetching).toBe(false)
+
+    const viewCase = makeDelayedClient()
+    const view = viewCase.client.notification.createQuery({ limit: 1 })
+    cleanups.push(() => view.dispose())
+    await view.refetch()
+    expect(viewCase.listRequests).toHaveLength(1)
+    expect(viewCase.countRequests).toHaveLength(1)
+    expect(view.notifications.get().data?.notifications).toHaveLength(1)
+    expect(view.notifications.get().data?.hasMore).toBe(true)
+
+    await view.nextPage()
+    expect(viewCase.listRequests).toHaveLength(2)
+    expect(viewCase.listRequests[1]).not.toBeNull()
+    expect(view.notifications.get().data?.notifications).toHaveLength(1)
+    expect(view.notifications.get().data?.hasMore).toBe(false)
+    expect(view.notifications.get().isPending).toBe(false)
+})
+
+it('synchronizes >3s unmounted sign-out and same-user new-session re-login without leaking cached notifications', async () => {
+    const app = await setup({
+        fields: { tag: { type: 'string' } },
+        list: { filters: ['tag'] },
+    })
+    cleanups.push(app.close)
+    const sessionOne = await app.user('relogin-user')
+    const sessionTwo = await app.ctx.test.login({ userId: sessionOne.id })
+    const sessionThree = await app.ctx.test.login({ userId: sessionOne.id })
+    await app.auth.api.sendNotification({
+        body: { recipients: [sessionOne.id], idempotencyKey: 's-1', notification: { type: 'event', tag: 'first' } },
+    })
+
+    let activeCookie = sessionOne.headers.get('cookie') ?? ''
+    let listFetches = 0
+    let failList = false
+    const listTags: (string | null)[] = []
+
+    const customFetchImpl: typeof fetch = async (input, init) => {
+        const request = new Request(input, init)
+        request.headers.set('origin', 'http://localhost:3000')
+        if (activeCookie) request.headers.set('cookie', activeCookie)
+        else request.headers.delete('cookie')
+        const url = new URL(request.url)
+        if (url.pathname.endsWith('/notification/list')) {
+            listFetches++
+            listTags.push(url.searchParams.get('fields'))
+            if (failList) {
+                return new Response(JSON.stringify({ message: 'Service Unavailable' }), {
+                    status: 503,
+                    headers: { 'content-type': 'application/json' },
+                })
+            }
+        }
+        return app.auth.handler(request)
+    }
+
+    const client = createAuthClient({
+        baseURL: 'http://localhost:3000',
+        plugins: [notificationClient<typeof app.auth>({ defaultQuery: { fields: { tag: 'first' } } })],
+        fetchOptions: { customFetchImpl, retry: 0 },
+        sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+    })
+    const listAtom = client.$store.atoms.notifications as AuthQueryAtom<NotificationList>
+    const unsub1 = listAtom.subscribe(() => {})
+    await vi.waitFor(() => expect(listAtom.get().data?.notifications).toHaveLength(1))
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+        unsub1()
+        await vi.advanceTimersByTimeAsync(3500)
+    } finally {
+        vi.useRealTimers()
+    }
+
+    // Sign out while unmounted, notify $sessionSignal, then invoke refetch(): must refresh session and send 0 notification fetches.
+    activeCookie = ''
+    const fetchesBeforeSignout = listFetches
+    client.$store.notify('$sessionSignal')
+    await client.notification.refetch()
+    expect(listFetches).toBe(fetchesBeforeSignout)
+    expect(listAtom.get().data).toBeNull()
+    expect(listAtom.get().isPending).toBe(false)
+
+    // Log back in as the same userId with a second session, refetch custom query, unmount >3s,
+    // then silently switch to a third session without firing $sessionSignal.
+    activeCookie = sessionTwo.headers.get('cookie') ?? ''
+    client.$store.notify('$sessionSignal')
+    const unsub2 = listAtom.subscribe(() => {})
+    await vi.waitFor(() => expect(listAtom.get().data?.notifications).toHaveLength(1))
+    await client.notification.refetch({ read: 'all' })
+    expect(listAtom.get().data?.notifications).toHaveLength(1)
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+        unsub2()
+        await vi.advanceTimersByTimeAsync(3500)
+    } finally {
+        vi.useRealTimers()
+    }
+
+    activeCookie = sessionThree.headers.get('cookie') ?? ''
+    await (client.$store.atoms.session as AuthQueryAtom<unknown>).get().refetch()
+    expect(listAtom.get().data).toBeNull()
+
+    // Failing /notification/list on the new session must not retain sessionTwo's cached data and resets defaultQuery.
+    failList = true
+    await client.useNotifications.get().refetch()
+    expect(listAtom.get().data).toBeNull()
+    expect(listTags.at(-1)).toBe(JSON.stringify({ tag: 'first' }))
+})

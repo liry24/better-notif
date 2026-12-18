@@ -8,7 +8,7 @@ import { afterEach, expect, it, vi } from 'vite-plus/test'
 import * as z from 'zod'
 
 import { notificationClient, notificationDateHeader as clientDateHeader } from '../../packages/better-notif/src/client'
-import { notificationFetchPlugin } from '../../packages/better-notif/src/client-transport'
+import { isNotificationRequest, notificationFetchPlugin } from '../../packages/better-notif/src/client-transport'
 import { notificationDateHeader as serverDateHeader } from '../../packages/better-notif/src/index'
 import { encodeNotificationDates, notificationDateHeader } from '../../packages/better-notif/src/transport'
 import { setup } from '../utils'
@@ -408,7 +408,7 @@ it('reports completed mutation identities when application date fields exceed th
         body: {
             recipients: [okUser.id],
             idempotencyKey: 'within-8k',
-            notification: { type: 'ok', [okField]: new Date() } as never,
+            notification: { type: 'ok', [okField]: new Date() },
         },
     })
     expect((await okApp.request('/notification/list', okUser.headers)).status).toBe(200)
@@ -421,7 +421,7 @@ it('reports completed mutation identities when application date fields exceed th
         body: {
             recipients: [user.id],
             idempotencyKey: 'large-date-field',
-            notification: { type: 'large', [field]: new Date() } as never,
+            notification: { type: 'large', [field]: new Date() },
         },
     })
     const item = created.results[0]!
@@ -560,4 +560,64 @@ it('handles SSR relative baseURL with absolute URLs, empty date header diagnosti
             .filter((item) => item.id !== 'legacy-bad-date')
             .every((item) => item.schemaStatus === 'current' && item.dueAt instanceof Date),
     ).toBe(true)
+})
+
+it('strips multiple trailing slashes from baseURL and request URLs while enforcing path prefix boundaries', async () => {
+    expect(
+        isNotificationRequest({
+            url: 'https://example.com/api/auth/notification/list',
+            baseURL: 'https://example.com/api/auth///',
+        }),
+    ).toBe(true)
+    expect(
+        isNotificationRequest({
+            url: 'https://example.com/api/auth/notification/list///',
+            baseURL: 'https://example.com/api/auth//',
+        }),
+    ).toBe(true)
+    expect(
+        isNotificationRequest({ url: 'https://example.com/notification/list', baseURL: 'https://example.com///' }),
+    ).toBe(true)
+    expect(
+        isNotificationRequest({
+            url: 'https://example.com/api/auth2/notification/list',
+            baseURL: 'https://example.com/api/auth///',
+        }),
+    ).toBe(false)
+    expect(
+        isNotificationRequest({ url: 'https://example.com/api/auth', baseURL: 'https://example.com/api/auth///' }),
+    ).toBe(false)
+    expect(
+        isNotificationRequest({
+            url: 'https://evil.example/api/auth/notification/list',
+            baseURL: 'https://example.com/api/auth//',
+        }),
+    ).toBe(false)
+
+    const iso = '2026-01-01T00:00:00.000Z'
+    const payload = {
+        notifications: [{ id: 'slash-1', type: 'test', createdAt: new Date(iso) }],
+        total: 1,
+        hasMore: false,
+        nextCursor: null,
+        hooks: { status: 'skipped', failed: [] },
+    }
+    const header = encodeNotificationDates(payload)
+    const $fetch = createFetch({
+        baseURL: 'https://example.com/api/auth///',
+        plugins: [notificationFetchPlugin],
+        customFetchImpl: async (input) => {
+            const parsed = new URL(input instanceof Request ? input.url : String(input))
+            if (parsed.pathname.startsWith('/api/auth2/')) {
+                return Response.json({ notifications: [{ createdAt: iso }] })
+            }
+            return Response.json(payload, { headers: { [notificationDateHeader]: header } })
+        },
+    })
+    const matched = await $fetch<typeof payload>('/notification/list///')
+    expect(matched.data?.notifications[0]?.createdAt).toBeInstanceOf(Date)
+    const wrongPrefix = await $fetch<{ notifications: { createdAt: string }[] }>(
+        'https://example.com/api/auth2/notification/list',
+    )
+    expect(wrongPrefix.data?.notifications[0]?.createdAt).toBe(iso)
 })

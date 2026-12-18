@@ -8,7 +8,19 @@ import { contentSchema, identifier, schema as baseSchema } from './schema'
 import type { BaseContent, BaseInput } from './schema'
 import type { Notification, StoredNotification } from './types'
 
-export type NotificationField = DBFieldAttribute & { validate?: StandardSchemaV1 | undefined }
+type BivariantTransformFn = {
+    bivarianceHack(this: void, value: unknown): unknown
+}['bivarianceHack']
+
+export type NotificationFieldTransform = {
+    input?: BivariantTransformFn | undefined
+    output?: BivariantTransformFn | undefined
+}
+
+export type NotificationField = Omit<DBFieldAttribute, 'transform'> & {
+    transform?: NotificationFieldTransform | undefined
+    validate?: StandardSchemaV1 | undefined
+}
 export type NotificationFields = Record<string, NotificationField>
 export type NotificationFilterField<F extends NotificationFields> = {
     [N in keyof F & string]: F[N]['returned'] extends false
@@ -47,45 +59,99 @@ export type NotificationFieldsOf<F extends NotificationFields, K extends Notific
     >
 }
 
+type DecodedOutput<A extends NotificationField, R> = A extends { references: { field: 'id' } }
+    ? R extends null | undefined
+        ? R
+        : string
+    : A['type'] extends 'json' | 'string[]' | 'number[]'
+      ? R extends string
+          ? R | InferDBValueType<A['type']>
+          : R
+      : A['type'] extends 'date'
+        ? R extends string
+            ? R | Date
+            : R
+        : A['type'] extends 'boolean'
+          ? R extends number
+              ? R | boolean
+              : R
+          : R
+
+type AdapterOutput<A extends NotificationField> = DecodedOutput<
+    A,
+    A extends { transform: { output: (...args: never[]) => infer R } } ? Awaited<R> : InferDBValueType<A['type']>
+>
+
+type TransformInputValue<A extends NotificationField> = A extends {
+    transform: { input: (value: infer I) => unknown }
+}
+    ? Exclude<I, null | undefined>
+    : InferDBValueType<A['type']>
+
 type InputValue<A extends NotificationField> =
     | (A extends { validate: infer V extends StandardSchemaV1 }
           ? StandardSchemaV1.InferInput<V>
           : A extends { validator: { input: infer V extends StandardSchemaV1 } }
             ? StandardSchemaV1.InferInput<V>
-            : InferDBValueType<A['type']>)
+            : TransformInputValue<A>)
     | (A['required'] extends false ? null : never)
+
 type OutputValue<A extends NotificationField> = A extends { validator: { output: infer V extends StandardSchemaV1 } }
     ? StandardSchemaV1.InferOutput<V>
     : A extends { validate: infer V extends StandardSchemaV1 }
       ? A extends { transform: { input: unknown } } | { transform: { output: unknown } }
-          ? InferDBValueType<A['type']>
+          ? AdapterOutput<A>
           : StandardSchemaV1.InferOutput<V>
       : A extends { validator: { input: infer V extends StandardSchemaV1 } }
         ? A extends { transform: { input: unknown } } | { transform: { output: unknown } }
-            ? InferDBValueType<A['type']>
+            ? AdapterOutput<A>
             : StandardSchemaV1.InferOutput<V>
-        : InferDBValueType<A['type']>
-type HasDefault<A> = A extends { defaultValue: unknown } ? true : false
+        : AdapterOutput<A>
+
+type HasDefault<A> = A extends { defaultValue: infer D }
+    ? [Exclude<D, undefined>] extends [never]
+        ? false
+        : true
+    : false
+
+type OptionalInputKey<A extends NotificationField> =
+    HasDefault<A> extends true
+        ? true
+        : A['required'] extends false
+          ? true
+          : undefined extends InputValue<A>
+            ? true
+            : false
+
+type ConcreteKey<K> = string extends K ? never : K
+
 type RequiredInput<F extends NotificationFields> = {
-    [N in keyof F]: F[N]['input'] extends false
+    [N in keyof F]: ConcreteKey<N> extends never
         ? never
-        : HasDefault<F[N]> extends true
+        : F[N]['input'] extends false
           ? never
-          : F[N]['required'] extends false
+          : OptionalInputKey<F[N]> extends true
             ? never
             : N
 }[keyof F]
+
 type InputFields<F extends NotificationFields> = {
-    [N in keyof F as N extends RequiredInput<F> ? N : never]: NonNullable<InputValue<F[N]>>
+    [N in keyof F as N extends RequiredInput<F> ? N : never]: Exclude<InputValue<F[N]>, undefined>
 } & {
-    [N in keyof F as F[N]['input'] extends false ? never : N extends RequiredInput<F> ? never : N]?:
-        | InputValue<F[N]>
-        | undefined
+    [
+        N in keyof F as ConcreteKey<N> extends never
+            ? never
+            : F[N]['input'] extends false
+              ? never
+              : N extends RequiredInput<F>
+                ? never
+                : N
+    ]?: InputValue<F[N]> | undefined
 }
 type OutputFields<F extends NotificationFields> = {
-    [N in keyof F as F[N]['returned'] extends false ? never : N]: F[N]['required'] extends false
-        ? OutputValue<F[N]> | null
-        : OutputValue<F[N]>
+    [
+        N in keyof F as ConcreteKey<N> extends never ? never : F[N]['returned'] extends false ? never : N
+    ]: F[N]['required'] extends false ? OutputValue<F[N]> | null : OutputValue<F[N]>
 }
 export type NotificationInput<
     F extends NotificationFields = {},
@@ -107,7 +173,7 @@ type PreparedValue<A extends NotificationField> = A extends { validate: infer V 
     ? StandardSchemaV1.InferOutput<V>
     : A extends { validator: { input: infer V extends StandardSchemaV1 } }
       ? StandardSchemaV1.InferOutput<V>
-      : InferDBValueType<A['type']>
+      : TransformInputValue<A>
 type PreparedFields<F extends NotificationFields> = {
     [N in keyof F as F[N]['returned'] extends false ? never : N]:
         | PreparedValue<F[N]>
@@ -207,7 +273,7 @@ function normalizeJSONContainer(value: unknown): JSONContainer | undefined {
     return result.value
 }
 
-function matchesField(value: unknown, field: DBFieldAttribute): boolean {
+function matchesField(value: unknown, field: Pick<DBFieldAttribute, 'type' | 'required'>): boolean {
     if (value === null || value === undefined) return field.required === false
     if (Array.isArray(field.type)) return typeof value === 'string' && field.type.includes(value)
     switch (field.type) {
@@ -306,6 +372,47 @@ const denyScope = (): never => {
     })
 }
 
+const normalizedCol = (name: string) => name.replace(/([a-z0-9])([A-Z])/gu, '$1_$2').toLowerCase()
+
+function toDBFieldAttribute(field: NotificationField): DBFieldAttribute {
+    const { validate: _validate, transform, ...rest } = field
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Adapter transforms accept and return arbitrary user-defined runtime values.
+    const input = transform?.input as NonNullable<DBFieldAttribute['transform']>['input']
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Adapter transforms accept and return arbitrary user-defined runtime values.
+    const output = transform?.output as NonNullable<DBFieldAttribute['transform']>['output']
+    if (!['json', 'string[]', 'number[]'].includes(String(field.type))) {
+        if (!transform) return rest
+        return {
+            ...rest,
+            transform: {
+                ...(input ? { input } : {}),
+                ...(output ? { output } : {}),
+            },
+        }
+    }
+    return {
+        ...rest,
+        transform: {
+            ...(input ? { input } : {}),
+            async output(value) {
+                if ((value === null || (field.type === 'json' && value === 'null')) && !field.required) return null
+                const transformed = output ? await output(value) : value
+                if (typeof transformed !== 'string') return transformed
+                // Core's fallback JSON decoder revives strings as Dates. Parse containers first.
+                try {
+                    const parsed: unknown = JSON.parse(transformed)
+                    if (field.type === 'json' && parsed === null && !field.required) return null
+                    const normalized = normalizeJSONContainer(parsed)
+                    if (normalized !== undefined) return normalized
+                } catch {
+                    // Let the native adapter retain its handling of malformed historical values.
+                }
+                return transformed
+            },
+        },
+    }
+}
+
 export function createNotificationModel<F extends NotificationFields, K extends NotificationTypes>(
     common: F | undefined,
     types: K | undefined,
@@ -340,15 +447,14 @@ export function createNotificationModel<F extends NotificationFields, K extends 
     }
     const logicalFields = (type: string) => ({ ...shared, ...registry?.[type]?.fields })
     const baseFields: Record<string, DBFieldAttribute> = { ...baseSchema.notification.fields }
-    const reserved = new Set([
-        'id',
-        'schemaStatus',
-        '__proto__',
-        'prototype',
-        'constructor',
-        ...Object.keys(baseSchema.notification.fields),
-    ])
-    const columns = new Set(['id', 'schemastatus', '__proto__', 'prototype', 'constructor'])
+    const prototypeKeys = Object.getOwnPropertyNames(Object.prototype)
+    const reserved = new Set(
+        ['id', 'schemaStatus', 'prototype', ...prototypeKeys, ...Object.keys(baseSchema.notification.fields)].map(
+            (key) => key.toLowerCase(),
+        ),
+    )
+    const columns = new Set(['id', 'schemastatus', 'prototype', ...prototypeKeys].map((key) => key.toLowerCase()))
+    const normalizedColumns = new Set(['id', 'schemaStatus', 'prototype', ...prototypeKeys].map(normalizedCol))
     const fieldOverrides = config?.fields
     if (fieldOverrides !== undefined) {
         if (!fieldOverrides || typeof fieldOverrides !== 'object' || Array.isArray(fieldOverrides))
@@ -370,20 +476,34 @@ export function createNotificationModel<F extends NotificationFields, K extends 
     }
     for (const [name, attribute] of Object.entries(baseFields)) {
         const column = attribute.fieldName ?? name
-        if (!/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(column) || columns.has(column.toLowerCase()))
+        const normalizedColumn = normalizedCol(column)
+        if (
+            !/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(column) ||
+            columns.has(column.toLowerCase()) ||
+            normalizedColumns.has(normalizedColumn)
+        )
             throw new Error(`Conflicting notification column: ${column}`)
         columns.add(column.toLowerCase())
+        normalizedColumns.add(normalizedColumn)
     }
     for (const key of Object.keys(baseSchema.notification.fields)) {
         columns.add(key.toLowerCase())
+        normalizedColumns.add(normalizedCol(key))
     }
     for (const [name, attribute] of Object.entries(fields)) {
-        if (reserved.has(name) || !/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(name))
+        if (reserved.has(name.toLowerCase()) || !/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(name))
             throw new Error(`Invalid notification field name: ${name}`)
         const column = attribute.fieldName ?? name
-        if (!/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(column) || columns.has(column.toLowerCase()))
+        const normalizedColumn = normalizedCol(column)
+        if (
+            !/^[a-zA-Z][a-zA-Z0-9_]*$/u.test(column) ||
+            columns.has(column.toLowerCase()) ||
+            normalizedColumns.has(normalizedColumn)
+        )
             throw new Error(`Conflicting notification column: ${column}`)
+        reserved.add(name.toLowerCase())
         columns.add(column.toLowerCase())
+        normalizedColumns.add(normalizedColumn)
         const field: NotificationField = { ...attribute, required: attribute.required !== false }
         if (field.input === false && field.required && field.defaultValue === undefined)
             throw new Error(`Non-input required field needs a default: ${name}`)
@@ -429,37 +549,10 @@ export function createNotificationModel<F extends NotificationFields, K extends 
             ...(modelName ? { modelName } : {}),
             fields: Object.fromEntries(
                 Object.entries({ ...baseFields, ...fields }).map(
-                    ([name, field]: [string, DBFieldAttribute]): [string, DBFieldAttribute] => {
-                        if (!['json', 'string[]', 'number[]'].includes(String(field.type))) return [name, field]
-                        const output = field.transform?.output
-                        return [
-                            name,
-                            {
-                                ...field,
-                                transform: {
-                                    ...field.transform,
-                                    async output(value) {
-                                        if (
-                                            (value === null || (field.type === 'json' && value === 'null')) &&
-                                            !field.required
-                                        )
-                                            return null
-                                        const transformed = output ? await output(value) : value
-                                        if (typeof transformed !== 'string') return transformed
-                                        // Core's fallback JSON decoder revives strings as Dates. Parse containers first.
-                                        try {
-                                            const parsed: unknown = JSON.parse(transformed)
-                                            const normalized = normalizeJSONContainer(parsed)
-                                            if (normalized !== undefined) return normalized
-                                        } catch {
-                                            // Let the native adapter retain its handling of malformed historical values.
-                                        }
-                                        return transformed
-                                    },
-                                },
-                            } satisfies DBFieldAttribute,
-                        ]
-                    },
+                    ([name, field]: [string, NotificationField]): [string, DBFieldAttribute] => [
+                        name,
+                        toDBFieldAttribute(field),
+                    ],
                 ),
             ),
         },
@@ -521,7 +614,24 @@ export function createNotificationModel<F extends NotificationFields, K extends 
             let value: unknown = row[name] ?? null
             if (field.required && value === null) current = false
             if (!field.validator?.output) {
-                if (field.type === 'json' && value !== null) {
+                if (field.transform?.output) {
+                    if (value !== null) {
+                        if (value instanceof Date) {
+                            if (!Number.isFinite(value.getTime())) {
+                                current = false
+                                value = null
+                            }
+                        } else {
+                            const normalized = normalizeJSON(value)
+                            if (normalized.ok) {
+                                value = normalized.value
+                            } else {
+                                current = false
+                                value = null
+                            }
+                        }
+                    }
+                } else if (field.type === 'json' && value !== null) {
                     const normalized = normalizeJSONContainer(value)
                     if (normalized === undefined) current = false
                     else value = normalized

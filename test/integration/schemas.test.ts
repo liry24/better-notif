@@ -886,3 +886,80 @@ it('passes null and undefined through root optional fields with transforms witho
     expect(numOutput).not.toHaveBeenCalled()
     expect(jsonOutput).not.toHaveBeenCalled()
 })
+
+it('rejects camelCase/snake_case column collisions and prototype keys, while keeping standalone transform outputs current', async () => {
+    expect(() =>
+        notification({
+            fields: {
+                fooBar: { type: 'string' },
+                foo_bar: { type: 'string' },
+            },
+        }),
+    ).toThrow('Conflicting notification column')
+    expect(() =>
+        notification({
+            fields: {
+                custom: { type: 'string', fieldName: 'created_at' },
+            },
+        }),
+    ).toThrow('Conflicting notification column')
+    expect(() =>
+        notification({
+            schema: { fields: { readAt: { fieldName: 'created_at' } } },
+        }),
+    ).toThrow('Conflicting notification column')
+    expect(() =>
+        notification({
+            schema: { fields: { createdAt: { fieldName: 'read_at' } } },
+        }),
+    ).toThrow('Conflicting notification column')
+    for (const reservedName of ['toString', 'hasOwnProperty', 'constructor', 'prototype']) {
+        expect(() => notification({ fields: { [reservedName]: { type: 'string' } } })).toThrow(
+            'Invalid notification field name',
+        )
+        expect(() => notification({ fields: { safe: { type: 'string', fieldName: reservedName } } })).toThrow(
+            'Conflicting notification column',
+        )
+    }
+
+    const app = await setup({
+        fields: {
+            coded: {
+                type: 'string',
+                transform: {
+                    input: (value: number) => `v:${value}`,
+                    output: (value: string) => Number(value.slice(2)),
+                },
+            },
+            payload: {
+                type: 'json',
+                transform: {
+                    output: (value: unknown) => (typeof value === 'string' ? value.replace(/^prefix:/u, '') : value),
+                },
+            },
+        },
+    })
+    cleanups.push(app.close)
+    const user = await app.user()
+    const sent = await app.auth.api.sendNotification({
+        body: {
+            recipients: [user.id],
+            idempotencyKey: 'standalone-transform',
+            notification: { type: 'event', coded: 42, payload: { nested: '2026-01-01T00:00:00.000Z' } },
+        },
+    })
+    expect(sent.results[0]).toMatchObject({
+        status: 'created',
+        notification: {
+            schemaStatus: 'current',
+            coded: 42,
+            payload: { nested: '2026-01-01T00:00:00.000Z' },
+        },
+    })
+    const listed = await app.auth.api.listNotifications({ headers: user.headers, query: {} })
+    expect(listed.notifications[0]).toMatchObject({
+        schemaStatus: 'current',
+        coded: 42,
+        payload: { nested: '2026-01-01T00:00:00.000Z' },
+    })
+})
