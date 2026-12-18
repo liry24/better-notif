@@ -138,6 +138,10 @@ const schemaCaseArb: Arbitrary<SchemaCase> = weighted(
 )
 
 const throwsErr = (fn: () => unknown) => 'threw' in outcome(fn)
+const throwsMsg = (fn: () => unknown, prefix: string) => {
+    const r = outcome(fn)
+    return 'threw' in r && typeof r.message === 'string' && r.message.startsWith(prefix)
+}
 
 function makeDepth(n: number): Record<string, unknown> {
     let cur: Record<string, unknown> = { leaf: 1 }
@@ -745,6 +749,10 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                         protoType: true,
                         redeclareCommon: true,
                         conflictStorage: true,
+                        diffStorageNullVsObj: true,
+                        diffStorageObjVsNull: true,
+                        diffStorageBoolVsObj: true,
+                        diffStorageObjVsBool: true,
                         sharedNestedValid: true,
                         diffEnumLen: true,
                         diffEnumElem: true,
@@ -753,6 +761,7 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                         overTypeLen: true,
                         badTypeId: true,
                         reservedField: true,
+                        reservedFieldSafeCol: true,
                         snakeCollision: true,
                         fieldColId: true,
                         fieldColSchemaStatus: true,
@@ -760,11 +769,17 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                         fieldColUserSnake: true,
                         badFieldNameIdent: true,
                         badKeyIdent: true,
+                        badKeyIdentSafeCol: true,
+                        dupFieldCaseDistinctCols: true,
+                        customColCaseOnly: true,
                         badSchemaOverride: true,
                         schemaOverrideCollision: true,
                         baseOverrideColConflict: true,
+                        baseOverrideColLowerCase: true,
                         baseOverrideColId: true,
                         badFieldsNotObj: true,
+                        badFieldsNull: true,
+                        badFieldsNum: true,
                         badFieldsArray: true,
                         undefOverrideSkipped: true,
                         emptyOverrideOk: true,
@@ -785,6 +800,7 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                             readAtFieldName: 'read_at_col',
                             readAtReq: false,
                             teamTagReq: false,
+                            teamTagNoTransform: true,
                             countSchemaReq: false,
                             sysReturned: false,
                             titleSchemaReq: true,
@@ -793,7 +809,8 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                 ],
             ]
         case 'adapter-transform': {
-            if (h.mode === 'native-req') return [['tx', { inOk: true, inVal: 42, outVal: 'decoded:21' }]]
+            if (h.mode === 'native-req')
+                return [['tx', { inOk: true, inVal: 42, outVal: 'decoded:21', nativeJsonStrOut: '{"K":1}' }]]
             if (h.mode === 'native-opt-null') return [['tx', { inNull: null, outNull: null }]]
             if (h.mode === 'native-bad')
                 return [
@@ -836,7 +853,19 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                 ]
             if (h.mode === 'json-out-nonstring') return [['tx', { returned: { customObj: 9 } }]]
             if (h.mode === 'json-out-bad') return [['tx', { returned: '{broken' }]]
-            return [['tx', { returnedNull: null, returnedJsonNull: null, wrappedNull: null }]]
+            return [
+                [
+                    'tx',
+                    {
+                        returnedNull: null,
+                        returnedJsonNull: null,
+                        callsBeforeWrapped: 0,
+                        wrappedNull: null,
+                        callsAfterWrapped: 1,
+                        strArrNullStr: 'null',
+                    },
+                ],
+            ]
         }
         case 'prepare': {
             if (h.mode === 'valid-shared-hash') {
@@ -848,6 +877,7 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                             diffValHash: true,
                             cloned: true,
                             secretVal: null,
+                            otherTypeFieldNull: true,
                             optNullCalls: 0,
                             txOk: true,
                         },
@@ -983,6 +1013,9 @@ function modelFields(h: FieldsOp): readonly Entry[] {
                             circularObjThrew: true,
                             circularArrThrew: true,
                             badArrChildThrew: true,
+                            nestedNonEnumThrew: true,
+                            nestedGetterThrew: true,
+                            undefInArrCode: 'NOTIFICATION_INVALID_FIELDS',
                             nullProtoOk: true,
                             dagSharedOk: true,
                         },
@@ -1298,11 +1331,45 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                             { a: { fields: { x: { type: 'string' } } } },
                         ),
                     ),
-                    conflictStorage: throwsErr(() =>
-                        createNotificationModel(undefined, {
-                            a: { fields: { x: { type: 'string' } } },
-                            b: { fields: { x: { type: 'number' } } },
-                        }),
+                    conflictStorage: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, {
+                                a: { fields: { x: { type: 'string' } } },
+                                b: { fields: { x: { type: 'number' } } },
+                            }),
+                        'Conflicting notification storage definitions:',
+                    ),
+                    diffStorageNullVsObj: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, {
+                                a: { fields: { x: { type: 'string', references: null as never } } },
+                                b: { fields: { x: { type: 'string', references: { model: 'u', field: 'id' } } } },
+                            }),
+                        'Conflicting notification storage definitions:',
+                    ),
+                    diffStorageObjVsNull: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, {
+                                a: { fields: { x: { type: 'string', references: { model: 'u', field: 'id' } } } },
+                                b: { fields: { x: { type: 'string', references: null as never } } },
+                            }),
+                        'Conflicting notification storage definitions:',
+                    ),
+                    diffStorageBoolVsObj: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, {
+                                a: { fields: { x: { type: 'string', index: true } } },
+                                b: { fields: { x: { type: 'string', index: {} as never } } },
+                            }),
+                        'Conflicting notification storage definitions:',
+                    ),
+                    diffStorageObjVsBool: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, {
+                                a: { fields: { x: { type: 'string', index: {} as never } } },
+                                b: { fields: { x: { type: 'string', index: true } } },
+                            }),
+                        'Conflicting notification storage definitions:',
                     ),
                     sharedNestedValid: !throwsErr(() =>
                         createNotificationModel(undefined, {
@@ -1334,6 +1401,14 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     reservedField: throwsErr(() =>
                         createNotificationModel({ toString: { type: 'string' as const } } as never, undefined),
                     ),
+                    reservedFieldSafeCol: throwsMsg(
+                        () =>
+                            createNotificationModel(
+                                { toString: { type: 'string' as const, fieldName: 'safe_col' } } as never,
+                                undefined,
+                            ),
+                        'Invalid notification field name:',
+                    ),
                     snakeCollision: throwsErr(() =>
                         createNotificationModel({ teamId: { type: 'string' }, team_id: { type: 'string' } }, undefined),
                     ),
@@ -1353,6 +1428,33 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         createNotificationModel({ tag: { type: 'string', fieldName: '1bad' } }, undefined),
                     ),
                     badKeyIdent: throwsErr(() => createNotificationModel({ ['1bad']: { type: 'string' } }, undefined)),
+                    badKeyIdentSafeCol: throwsMsg(
+                        () =>
+                            createNotificationModel({ ['1bad']: { type: 'string', fieldName: 'safe_col' } }, undefined),
+                        'Invalid notification field name:',
+                    ),
+                    dupFieldCaseDistinctCols: throwsMsg(
+                        () =>
+                            createNotificationModel(
+                                {
+                                    myTag: { type: 'string', fieldName: 'col_a' },
+                                    mytag: { type: 'string', fieldName: 'col_b' },
+                                },
+                                undefined,
+                            ),
+                        'Invalid notification field name:',
+                    ),
+                    customColCaseOnly: throwsMsg(
+                        () =>
+                            createNotificationModel(
+                                {
+                                    a: { type: 'string', fieldName: 'myCol' },
+                                    b: { type: 'string', fieldName: 'mycol' },
+                                },
+                                undefined,
+                            ),
+                        'Conflicting notification column:',
+                    ),
                     badSchemaOverride: throwsErr(() =>
                         createNotificationModel(undefined, undefined, {
                             fields: { unknownBase: { fieldName: 'u' } } as unknown as { readAt: { fieldName: string } },
@@ -1366,14 +1468,31 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     baseOverrideColConflict: throwsErr(() =>
                         createNotificationModel(undefined, undefined, { fields: { readAt: { fieldName: 'user_id' } } }),
                     ),
+                    baseOverrideColLowerCase: throwsMsg(
+                        () =>
+                            createNotificationModel(undefined, undefined, {
+                                fields: { readAt: { fieldName: 'schemastatus' } },
+                            }),
+                        'Conflicting notification column:',
+                    ),
                     baseOverrideColId: throwsErr(() =>
                         createNotificationModel(undefined, undefined, { fields: { readAt: { fieldName: 'id' } } }),
                     ),
-                    badFieldsNotObj: throwsErr(() =>
-                        createNotificationModel(undefined, undefined, { fields: 'bad' } as never),
+                    badFieldsNotObj: throwsMsg(
+                        () => createNotificationModel(undefined, undefined, { fields: 'bad' } as never),
+                        'Invalid notification schema fields',
                     ),
-                    badFieldsArray: throwsErr(() =>
-                        createNotificationModel(undefined, undefined, { fields: [] } as never),
+                    badFieldsNull: throwsMsg(
+                        () => createNotificationModel(undefined, undefined, { fields: null } as never),
+                        'Invalid notification schema fields',
+                    ),
+                    badFieldsNum: throwsMsg(
+                        () => createNotificationModel(undefined, undefined, { fields: 123 } as never),
+                        'Invalid notification schema fields',
+                    ),
+                    badFieldsArray: throwsMsg(
+                        () => createNotificationModel(undefined, undefined, { fields: [] } as never),
+                        'Invalid notification schema fields',
                     ),
                     undefOverrideSkipped: !throwsErr(() =>
                         createNotificationModel(undefined, undefined, { fields: { readAt: undefined } }),
@@ -1438,6 +1557,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         readAtFieldName: customModel.schema.notification.fields.readAt?.fieldName,
                         readAtReq: customModel.schema.notification.fields.readAt?.required,
                         teamTagReq: customModel.schema.notification.fields.teamTag?.required,
+                        teamTagNoTransform: customModel.schema.notification.fields.teamTag?.transform === undefined,
                         countSchemaReq: customModel.schema.notification.fields.count?.required,
                         sysReturned: customModel.schema.notification.fields.sysRet?.returned,
                         titleSchemaReq: reqSharedModel.schema.notification.fields.title?.required,
@@ -1447,6 +1567,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
             }
 
             if (h.op === 'adapter-transform') {
+                let optJsonOutCalls = 0
                 const txModel = createNotificationModel(
                     {
                         numReq: {
@@ -1467,6 +1588,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                             transform: {
                                 input: (v: unknown) => v,
                                 output: (raw: unknown) => {
+                                    optJsonOutCalls++
                                     if (typeof raw === 'string' && raw.startsWith('wrap:')) return raw.slice(5)
                                     return raw
                                 },
@@ -1501,7 +1623,8 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                 if (h.mode === 'native-req') {
                     const inVal = (await numTx.input!(21)) as number
                     const outVal = (await numTx.output!(inVal)) as string
-                    observe('tx', { inOk: inVal === 42, inVal, outVal })
+                    const nativeJsonStrOut = await optNativeTx.output!('{"k":1}')
+                    observe('tx', { inOk: inVal === 42, inVal, outVal, nativeJsonStrOut })
                     return
                 }
                 if (h.mode === 'native-opt-null') {
@@ -1548,10 +1671,19 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     observe('tx', { returned })
                     return
                 }
+                const returnedNull = await optJsonTx.output!(null)
+                const returnedJsonNull = await optJsonTx.output!('null')
+                const callsBeforeWrapped = optJsonOutCalls
+                const wrappedNull = await optJsonTx.output!('wrap:null')
+                const callsAfterWrapped = optJsonOutCalls
+                const strArrNullStr = await strArrTx.output!('null')
                 observe('tx', {
-                    returnedNull: await optJsonTx.output!(null),
-                    returnedJsonNull: await optJsonTx.output!('null'),
-                    wrappedNull: await optJsonTx.output!('wrap:null'),
+                    returnedNull,
+                    returnedJsonNull,
+                    callsBeforeWrapped,
+                    wrappedNull,
+                    callsAfterWrapped,
+                    strArrNullStr,
                 })
                 return
             }
@@ -1638,6 +1770,7 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                         diffValHash: a.contentHash !== c.contentHash,
                         cloned: a.content !== (b.content as unknown),
                         secretVal: a.content.secret,
+                        otherTypeFieldNull: Object.hasOwn(a.content, 'failing') && a.content.failing === null,
                         optNullCalls: optValCalls,
                         txOk: (a.content.txPayload as { custom?: boolean } | undefined)?.custom === true,
                     })
@@ -1823,6 +1956,22 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                             (await settled(() =>
                                 m.prepare({ type: 'alert', title: 'x', payload: [{ bad: Number.NaN }] } as never),
                             )),
+                        nestedNonEnumThrew:
+                            'threw' in
+                            (await settled(() =>
+                                m.prepare({ type: 'alert', title: 'x', payload: { nested: nonEnumObj } } as never),
+                            )),
+                        nestedGetterThrew:
+                            'threw' in
+                            (await settled(() =>
+                                m.prepare({ type: 'alert', title: 'x', payload: { nested: getterObj } } as never),
+                            )),
+                        undefInArrCode:
+                            (
+                                (await settled(() =>
+                                    m.prepare({ type: 'alert', title: 'x', payload: [undefined] } as never),
+                                )) as { code?: string }
+                            ).code ?? null,
                         nullProtoOk: Boolean(
                             (await m.prepare({ type: 'alert', title: 'x', payload: nullProto } as never)).contentHash,
                         ),
@@ -2242,9 +2391,9 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     )
                     observe('filter', {
                         fields: res.map((w) =>
-                            w.field === 'dueAt'
-                                ? { field: w.field, isDate: w.value instanceof Date }
-                                : { field: w.field, value: w.value },
+                            w.value instanceof Date
+                                ? { field: w.field ?? null, isDate: true }
+                                : { field: w.field ?? null, value: w.value },
                         ),
                     })
                     return
@@ -2324,14 +2473,14 @@ oracleProperty<FieldsOp, readonly Entry[]>({
                     in100Len: Array.isArray(terms[5]?.value) ? terms[5].value.length : 0,
                     allAnd: terms.every((w) => w.connector === 'AND'),
                     terms: terms.slice(0, 4).map((w) =>
-                        w.field === 'createdAt'
+                        w.value instanceof Date
                             ? {
-                                  field: w.field,
+                                  field: w.field ?? null,
                                   operator: w.operator,
-                                  isDate: w.value instanceof Date,
+                                  isDate: true,
                                   connector: w.connector,
                               }
-                            : { field: w.field, operator: w.operator, value: w.value, connector: w.connector },
+                            : { field: w.field ?? null, operator: w.operator, value: w.value, connector: w.connector },
                     ),
                 })
                 return
