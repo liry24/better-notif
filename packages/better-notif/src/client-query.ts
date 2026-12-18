@@ -1,8 +1,7 @@
-/* oxlint-disable typescript/no-unsafe-type-assertion -- Preserve Better Fetch's overloaded call signature around guarded callbacks. */
-import type { BetterFetchOption } from '@better-fetch/fetch'
+/* oxlint-disable typescript/no-unsafe-type-assertion -- Atom state callbacks narrow untyped Better Fetch error/data payloads. */
 import type { BetterAuthClientPlugin } from 'better-auth'
-import { useAuthQuery } from 'better-auth/client'
-import type { AuthQueryAtom } from 'better-auth/client'
+import type { AuthQueryAtom, AuthQueryState } from 'better-auth/client'
+import { atom, onMount } from 'nanostores'
 import type { WritableAtom } from 'nanostores'
 
 import type { NotificationFields, NotificationTypes, NotificationFieldsOf } from './fields'
@@ -10,6 +9,7 @@ import type { NotificationListQuery } from './schema'
 import type { NotificationList, NotificationCount } from './types'
 
 export type AuthStatus = 'pending' | 'authenticated' | 'unauthenticated'
+export type SyncBeforeRefetch = () => Promise<boolean> | undefined
 
 type ClientFetch = Parameters<NonNullable<BetterAuthClientPlugin['getAtoms']>>[0]
 export interface NotificationQuery<F extends NotificationFields = {}, K extends NotificationTypes = {}> {
@@ -21,6 +21,9 @@ export interface NotificationQuery<F extends NotificationFields = {}, K extends 
     resetPage: () => Promise<void>
     dispose: () => void
 }
+
+const isServer = () => typeof window === 'undefined'
+const defaultSyncBeforeRefetch: SyncBeforeRefetch = () => undefined
 
 function cloneQuery<F extends NotificationFields>(input: NotificationListQuery<F>): NotificationListQuery<F> {
     return {
@@ -36,69 +39,158 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
     initial: NotificationListQuery<NotificationFieldsOf<F, K>>,
     onDispose: () => void = () => {},
     auth: () => AuthStatus = () => 'pending',
+    beforeRefetch: SyncBeforeRefetch = defaultSyncBeforeRefetch,
 ) {
     let query = cloneQuery(initial)
     let cursor = query.cursor
     let revision = 0
     let disposed = false
-    let manual = 0
     let getAuthStatus = auth
+    let syncBeforeRefetch = beforeRefetch
     const requests = new Map<string, number>()
-    const runManual = <T>(fn: () => T): T => {
-        manual++
-        try {
-            return fn()
-        } finally {
-            manual--
-        }
-    }
-    const scopedFetch = ((url: string, options?: BetterFetchOption) => {
-        if (disposed) return Promise.resolve({ data: null, error: null })
-        const status = getAuthStatus()
-        if (status === 'unauthenticated') {
-            const target = url === '/notification/unread-count' ? unreadCount : notifications
-            if (
-                target.value.isPending ||
-                target.value.data !== null ||
-                target.value.error !== null ||
-                target.value.isRefetching
-            ) {
-                target.set({ ...target.value, data: null, error: null, isPending: false, isRefetching: false })
-            }
-            return Promise.resolve({ data: null, error: null })
-        }
-        if (status === 'pending' && manual === 0) {
-            return Promise.resolve({ data: null, error: null })
-        }
-        const started = epoch.get()
-        const generation = revision
-        const request = (requests.get(url) ?? 0) + 1
-        requests.set(url, request)
-        const current = () =>
-            !disposed && started === epoch.get() && generation === revision && requests.get(url) === request
-        return $fetch(url, {
-            ...options,
-            onSuccess: (event) => (current() ? options?.onSuccess?.(event) : undefined),
-            onError: (event) => (current() ? options?.onError?.(event) : undefined),
-            onRequest: (event) => (current() ? options?.onRequest?.(event) : undefined),
-        }).catch((error: unknown) => {
-            if (!current()) return { data: null, error: null }
-            throw error
-        })
-    }) as ClientFetch
+
     const encodeFields = () => (query.fields === undefined ? {} : { fields: JSON.stringify(query.fields) })
-    const notifications = useAuthQuery<NotificationList<F, K>>(signal, '/notification/list', scopedFetch, () => ({
-        method: 'GET',
-        query: { ...query, ...encodeFields(), cursor },
+
+    const createQueryAtom = <T>(path: string, buildQuery: () => Record<string, unknown>) => {
+        let inFlight: Promise<void> | undefined
+
+        const waitReplacement = async (started: number, generation: number, request: number): Promise<void> => {
+            if (
+                disposed ||
+                started !== epoch.get() ||
+                generation !== revision ||
+                requests.get(path) === request ||
+                !inFlight
+            ) {
+                return
+            }
+            await inFlight
+            await waitReplacement(started, generation, request)
+        }
+
+        const runFetch = async (
+            isManual: boolean,
+            queryParams?: Parameters<AuthQueryState<T>['refetch']>[0],
+        ): Promise<void> => {
+            if (disposed) return
+            const status = getAuthStatus()
+            if (status === 'unauthenticated') {
+                const cur = store.value
+                if (cur.isPending || cur.data !== null || cur.error !== null || cur.isRefetching) {
+                    store.set({ ...cur, data: null, error: null, isPending: false, isRefetching: false })
+                }
+                return
+            }
+            if (status === 'pending' && !isManual) return
+
+            const started = epoch.get()
+            const generation = revision
+            const request = (requests.get(path) ?? 0) + 1
+            requests.set(path, request)
+            const current = () =>
+                !disposed && started === epoch.get() && generation === revision && requests.get(path) === request
+
+            const execute = (async () => {
+                try {
+                    await $fetch(path, {
+                        method: 'GET',
+                        query: { ...buildQuery(), ...queryParams?.query },
+                        onRequest: () => {
+                            if (!current()) return
+                            const cur = store.value
+                            store.set({ ...cur, isPending: cur.data === null, error: null, isRefetching: true })
+                        },
+                        onSuccess: (event) => {
+                            if (!current()) return
+                            store.set({
+                                ...store.value,
+                                data: event.data as T,
+                                error: null,
+                                isPending: false,
+                                isRefetching: false,
+                            })
+                        },
+                        onError: (event) => {
+                            if (!current()) return
+                            const cur = store.value
+                            store.set({
+                                ...cur,
+                                error: event.error,
+                                data: event.error.status === 401 ? null : cur.data,
+                                isPending: false,
+                                isRefetching: false,
+                            })
+                        },
+                    })
+                } catch (error: unknown) {
+                    if (!current()) return
+                    store.set({
+                        ...store.value,
+                        error: error as AuthQueryState<T>['error'],
+                        isPending: false,
+                        isRefetching: false,
+                    })
+                }
+            })()
+            inFlight = execute
+            try {
+                await execute
+            } finally {
+                if (inFlight === execute) inFlight = undefined
+            }
+            await waitReplacement(started, generation, request)
+        }
+
+        const refetchAtom: AuthQueryState<T>['refetch'] = async (queryParams) => {
+            if (disposed) return
+            const ready = syncBeforeRefetch()
+            if (ready instanceof Promise && !(await ready)) return
+            await runFetch(true, queryParams)
+        }
+
+        const store: AuthQueryAtom<T> = atom<AuthQueryState<T>>({
+            data: null,
+            error: null,
+            isPending: true,
+            isRefetching: false,
+            refetch: refetchAtom,
+        })
+        Object.defineProperty(store, Symbol.for('better-auth:auth-query'), { value: true })
+
+        onMount(store, () => {
+            if (isServer()) return undefined
+            let mounted = true
+            const mountedCounter = requests.get(path) ?? 0
+            const unlisten = signal.listen(() => {
+                if (!disposed && store.lc > 0) void runFetch(false)
+            })
+            queueMicrotask(() => {
+                if (!disposed && mounted && (requests.get(path) ?? 0) === mountedCounter) {
+                    void runFetch(false)
+                }
+            })
+            return () => {
+                mounted = false
+                unlisten()
+            }
+        })
+
+        return { store, runFetch }
+    }
+
+    const listQuery = createQueryAtom<NotificationList<F, K>>('/notification/list', () => ({
+        ...query,
+        ...encodeFields(),
+        cursor,
     }))
-    const unreadCount = useAuthQuery<NotificationCount>(signal, '/notification/unread-count', scopedFetch, () => ({
-        method: 'GET',
-        query: { type: query.type, archived: query.archived, ...encodeFields() },
+    const countQuery = createQueryAtom<NotificationCount>('/notification/unread-count', () => ({
+        type: query.type,
+        archived: query.archived,
+        ...encodeFields(),
     }))
-    const rawListRefetch = notifications.value.refetch
-    notifications.value.refetch = (queryParams) => runManual(() => rawListRefetch(queryParams))
-    const rawCountRefetch = unreadCount.value.refetch
-    unreadCount.value.refetch = (queryParams) => runManual(() => rawCountRefetch(queryParams))
+    const notifications = listQuery.store
+    const unreadCount = countQuery.store
+
     const settle = (pending: boolean) => {
         revision++
         // Reading .value avoids mounting inactive query atoms and starting unwanted requests.
@@ -106,10 +198,14 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
         unreadCount.set({ ...unreadCount.value, data: null, error: null, isPending: pending, isRefetching: false })
     }
     if (getAuthStatus() === 'unauthenticated') settle(false)
+
     const refetch = async () => {
         if (disposed) return
-        await Promise.all([notifications.value.refetch(), unreadCount.value.refetch()])
+        const ready = syncBeforeRefetch()
+        if (ready instanceof Promise && !(await ready)) return
+        await Promise.all([listQuery.runFetch(true), countQuery.runFetch(true)])
     }
+
     const api: NotificationQuery<F, K> = {
         get key() {
             return JSON.stringify({
@@ -130,18 +226,23 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
         unreadCount,
         refetch,
         async nextPage() {
+            if (disposed) return
+            const ready = syncBeforeRefetch()
+            if (ready instanceof Promise && !(await ready)) return
             const next = notifications.value.data?.nextCursor
             if (disposed || !next) return
             cursor = next
             revision++
             notifications.set({ ...notifications.value, data: null, error: null, isPending: true, isRefetching: false })
-            await notifications.value.refetch()
+            await listQuery.runFetch(true)
         },
         async resetPage() {
             if (disposed) return
+            const ready = syncBeforeRefetch()
+            if (ready instanceof Promise && !(await ready)) return
             cursor = undefined
             settle(getAuthStatus() !== 'unauthenticated')
-            await refetch()
+            await Promise.all([listQuery.runFetch(true), countQuery.runFetch(true)])
         },
         dispose() {
             if (disposed) return
@@ -153,8 +254,9 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
     }
     return {
         api,
-        bindAuth(next: () => AuthStatus) {
+        bindAuth(next: () => AuthStatus, nextBeforeRefetch?: SyncBeforeRefetch) {
             getAuthStatus = next
+            if (nextBeforeRefetch !== undefined) syncBeforeRefetch = nextBeforeRefetch
             if (getAuthStatus() === 'unauthenticated') settle(false)
         },
         reset() {

@@ -7,7 +7,7 @@ import {
     parseNotificationTransport,
 } from './transport'
 
-function isNotificationRequest(request: { url: string | URL; baseURL?: string | undefined }): boolean {
+export function isNotificationRequest(request: { url: string | URL; baseURL?: string | undefined }): boolean {
     const hasOrigin =
         typeof location !== 'undefined' && typeof location.origin === 'string' && location.origin !== 'null'
     const origin = hasOrigin ? location.origin : 'http://notification.invalid'
@@ -17,7 +17,7 @@ function isNotificationRequest(request: { url: string | URL; baseURL?: string | 
     } catch {
         return false
     }
-    const pathname = url.pathname.replace(/\/$/u, '')
+    const pathname = url.pathname.replace(/\/+$/u, '')
     if (request.baseURL !== undefined && request.baseURL.trim() !== '') {
         let base: URL
         try {
@@ -25,10 +25,10 @@ function isNotificationRequest(request: { url: string | URL; baseURL?: string | 
         } catch {
             return false
         }
-        const prefix = base.pathname.replace(/\/$/u, '')
+        const prefix = base.pathname.replace(/\/+$/u, '')
         return (
             url.origin === base.origin &&
-            pathname.startsWith(prefix) &&
+            pathname.startsWith(`${prefix}/`) &&
             isNotificationPath(pathname.slice(prefix.length))
         )
     }
