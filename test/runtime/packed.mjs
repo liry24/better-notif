@@ -74,6 +74,7 @@ try {
             },
         }),
     )
+    await writeFile(join(directory, '.npmrc'), 'allow-scripts=better-sqlite3\n')
     npm(['install', '--ignore-scripts', '--no-audit', '--no-fund'])
     // Run only the explicitly selected SQLite driver's native installation script.
     npm(['rebuild', 'better-sqlite3'])
