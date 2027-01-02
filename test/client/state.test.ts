@@ -710,3 +710,74 @@ it('does not re-enter pending when disposed during resetPage session sync, suppr
     expect(countAtom.get().error).not.toBeNull()
     expect(observedErrors).toHaveLength(1)
 })
+
+it('uses incoming session value during unmounted onSet transitions after an errored null session', async () => {
+    const app = await setup()
+    cleanups.push(app.close)
+    const userOne = await app.user('onset-user-1')
+    const userTwo = await app.user('onset-user-2')
+    const cookieOne = userOne.headers.get('cookie') ?? ''
+    let failSession = false
+
+    const client = createAuthClient({
+        baseURL: 'http://localhost:3000',
+        plugins: [notificationClient()],
+        fetchOptions: {
+            retry: 0,
+            customFetchImpl: async (input, init) => {
+                const request = new Request(input, init)
+                request.headers.set('origin', 'http://localhost:3000')
+                request.headers.set('cookie', cookieOne)
+                if (failSession && new URL(request.url).pathname.endsWith('/get-session')) {
+                    return new Response(JSON.stringify({ message: 'Unauthorized' }), {
+                        status: 401,
+                        headers: { 'content-type': 'application/json' },
+                    })
+                }
+                return app.auth.handler(request)
+            },
+        },
+        sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+    })
+
+    const listAtom = client.$store.atoms.notifications as AuthQueryAtom<NotificationList>
+    const sessionAtom = client.$store.atoms.session as AuthQueryAtom<{
+        user?: { id?: string | null } | null
+        session?: { id?: string | null } | null
+    }>
+
+    const unsub = listAtom.subscribe(() => {})
+    await vi.waitFor(() => expect(listAtom.get().isPending).toBe(false))
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+        unsub()
+        await vi.advanceTimersByTimeAsync(3500)
+    } finally {
+        vi.useRealTimers()
+    }
+
+    failSession = true
+    await sessionAtom.value.refetch()
+    expect(sessionAtom.value.data).toBeNull()
+    expect(sessionAtom.value.error).not.toBeNull()
+
+    client.$store.notify('$sessionSignal')
+    sessionAtom.set({
+        ...sessionAtom.value,
+        data: { user: { id: userTwo.id }, session: { id: 'sess-2' } },
+        error: null,
+        isPending: false,
+        isRefetching: false,
+    })
+    expect(listAtom.value.isPending).toBe(true)
+
+    sessionAtom.set({
+        ...sessionAtom.value,
+        data: null,
+        error: null,
+        isPending: false,
+        isRefetching: false,
+    })
+    expect(listAtom.value.isPending).toBe(false)
+})

@@ -147,9 +147,10 @@ export function notificationClient<A extends AuthConstraint = DefaultAuth>(
             let cachedAuthKey: string | null | undefined
             let lastSessionKey: string | null = null
             let pendingSync: Promise<boolean> | undefined
+            let incomingSession: SessionAtomState | undefined
 
             const activeAuth = (): string | null | undefined => {
-                const state = session.value
+                const state = incomingSession === undefined ? session.value : incomingSession
                 if (!state || state.isPending || refreshingSession || staleUnmountedSession) return undefined
                 return authKeyOf(state)
             }
@@ -207,24 +208,29 @@ export function notificationClient<A extends AuthConstraint = DefaultAuth>(
                 staleUnmountedSession = false
                 if (signalMounted) return
                 const nextKey = authKeyOf(newValue)
-                if (nextKey === null) {
-                    if (lastSessionKey !== null) {
-                        lastSessionKey = null
+                incomingSession = newValue
+                try {
+                    if (nextKey === null) {
+                        if (lastSessionKey !== null) {
+                            lastSessionKey = null
+                            defaults.replace(defaultQuery)
+                        }
+                        if (cachedAuthKey !== null) {
+                            cachedAuthKey = null
+                            clear()
+                        }
+                        return
+                    }
+                    if (lastSessionKey !== null && lastSessionKey !== nextKey) {
+                        lastSessionKey = nextKey
                         defaults.replace(defaultQuery)
                     }
-                    if (cachedAuthKey !== null) {
-                        cachedAuthKey = null
-                        clear()
+                    if (cachedAuthKey !== undefined && nextKey !== cachedAuthKey) {
+                        cachedAuthKey = undefined
+                        reset()
                     }
-                    return
-                }
-                if (lastSessionKey !== null && lastSessionKey !== nextKey) {
-                    lastSessionKey = nextKey
-                    defaults.replace(defaultQuery)
-                }
-                if (cachedAuthKey !== undefined && nextKey !== cachedAuthKey) {
-                    cachedAuthKey = undefined
-                    reset()
+                } finally {
+                    incomingSession = undefined
                 }
             })
             onMount(signal, () => {
