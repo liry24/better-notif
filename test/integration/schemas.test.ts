@@ -110,7 +110,7 @@ it('rejects missing conditional/global fields, unknown fields/kinds and invalid 
     const valid = { type: 'invoice', source: 'app', amount: 1 }
     const send = (value: unknown) =>
         app.auth.api.sendNotification({
-            body: { recipients: [user.id], idempotencyKey: 'bad', notification: value as any },
+            body: { recipients: [user.id], idempotencyKey: 'bad', notification: value as never },
         })
     for (const value of [
         { ...valid, amount: undefined },
@@ -247,7 +247,7 @@ it('supports explicitly selected JSON fields and rejects values that cannot surv
             body: {
                 recipients: [user.id],
                 idempotencyKey,
-                notification: { type: 'event', metadata } as any,
+                notification: { type: 'event', metadata } as never,
             },
         })
     const circular: Record<string, unknown> = {}
@@ -434,7 +434,7 @@ it('keeps type-local validators/defaults distinct while sharing compatible nulla
     const user = await app.user()
     const send = (value: unknown, idempotencyKey: string) =>
         app.auth.api.sendNotification({
-            body: { recipients: [user.id], idempotencyKey, notification: value as any },
+            body: { recipients: [user.id], idempotencyKey, notification: value as never },
         })
     const first = { type: 'first', source: 'app', value: 'hello' }
     expect((await send(first, 'first')).results[0]).toMatchObject({
@@ -539,7 +539,8 @@ it('rejects conflicting shared storage and validators without requiring schema c
             },
         }),
     ).toThrow('Conflicting notification input validators')
-    expect(() => notification({ types: { event: { required: ['value'] } } } as any)).toThrow(
+    const badTypeConfig: unknown = { types: { event: { required: ['value'] } } }
+    expect(() => notification(badTypeConfig as Parameters<typeof notification>[0])).toThrow(
         'Unknown notification type option',
     )
 })
@@ -803,11 +804,11 @@ it('maps built-in columns via schema.fields across storage, filters, list access
 })
 
 it('rejects invalid or colliding schema.fields overrides at configuration time', () => {
-    expect(() => notification({ schema: { fields: { unknown: { fieldName: 'x' } } } as any })).toThrow(
+    expect(() => notification({ schema: { fields: { unknown: { fieldName: 'x' } } } as never })).toThrow(
         'Invalid notification schema field',
     )
     expect(() =>
-        notification({ schema: { fields: { userId: { fieldName: 'user_id', type: 'number' } } } as any }),
+        notification({ schema: { fields: { userId: { fieldName: 'user_id', type: 'number' } } } as never }),
     ).toThrow('Invalid notification schema field option')
     expect(() => notification({ schema: { fields: { userId: { fieldName: 'bad-column' } } } })).toThrow(
         'Invalid notification column',
