@@ -27,23 +27,12 @@ export function isSafeNotificationHref(value: string): boolean {
         }
     }
     if (value.startsWith('/')) {
-        if (value.startsWith('//')) return false
-        try {
-            return new URL(value, 'https://notification.invalid').origin === 'https://notification.invalid'
-        } catch {
-            return false
-        }
+        return !value.startsWith('//')
     }
     if (!/^https?:\/\//iu.test(value)) return false
     try {
         const parsed = new URL(value)
-        return (
-            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-            parsed.hostname.length > 0 &&
-            !parsed.username &&
-            !parsed.password &&
-            !/^https?:\/\/[^/?#]*@/iu.test(value)
-        )
+        return !parsed.username && !parsed.password && !/^https?:\/\/[^/?#]*@/iu.test(value)
     } catch {
         return false
     }
@@ -77,7 +66,7 @@ export function inboxFields(options?: InboxFieldsOptions) {
 
 export function inboxActionField(maxItems = 5) {
     if (!Number.isInteger(maxItems) || maxItems < 1) throw new RangeError('maxItems must be a positive integer')
-    const actionValidate: StandardSchemaV1<NotificationAction[], NotificationAction[]> = z
+    const itemAndLength = z
         .array(
             z.strictObject({
                 id: z.string().trim().min(1).max(64).optional(),
@@ -86,32 +75,34 @@ export function inboxActionField(maxItems = 5) {
             }),
         )
         .max(maxItems)
-        .superRefine((actions, ctx) => {
-            const seenIds = new Set<string>()
-            const seenPairs = new Set<string>()
-            for (const [index, action] of actions.entries()) {
-                if (action.id !== undefined) {
-                    if (seenIds.has(action.id)) {
-                        ctx.addIssue({
-                            code: 'custom',
-                            path: [index, 'id'],
-                            message: 'Duplicate notification action id',
-                        })
+    const actionValidate: StandardSchemaV1<NotificationAction[], NotificationAction[]> = {
+        '~standard': {
+            version: 1,
+            vendor: 'better-notif',
+            validate(value) {
+                const parsed = itemAndLength.safeParse(value)
+                if (!parsed.success) return { issues: parsed.error.issues }
+                const seenIds = new Set<string>()
+                const seenPairs = new Set<string>()
+                const issues: StandardSchemaV1.Issue[] = []
+                for (const [index, action] of parsed.data.entries()) {
+                    if (action.id !== undefined) {
+                        if (seenIds.has(action.id)) {
+                            issues.push({ path: [index, 'id'], message: 'Duplicate notification action id' })
+                        }
+                        seenIds.add(action.id)
+                    } else {
+                        const pair = JSON.stringify([action.label, action.href])
+                        if (seenPairs.has(pair)) {
+                            issues.push({ path: [index], message: 'Duplicate notification action' })
+                        }
+                        seenPairs.add(pair)
                     }
-                    seenIds.add(action.id)
-                } else {
-                    const pair = JSON.stringify([action.label, action.href])
-                    if (seenPairs.has(pair)) {
-                        ctx.addIssue({
-                            code: 'custom',
-                            path: [index],
-                            message: 'Duplicate notification action',
-                        })
-                    }
-                    seenPairs.add(pair)
                 }
-            }
-        })
+                return issues.length ? { issues } : { value: parsed.data }
+            },
+        },
+    }
     return {
         actions: {
             type: 'json',

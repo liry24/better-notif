@@ -83,7 +83,7 @@ async function* iteratePages<TContext, F extends NotificationFields, K extends N
     if (Array.isArray(input.recipients)) {
         const remaining = prepareRecipients(input.recipients, input.cursor, serial)
         if (remaining.length === 0) return !control?.signal?.aborted
-        for (let offset = 0; offset < remaining.length; offset += limit) {
+        for (let offset = 0; ; offset += limit) {
             if (control?.signal?.aborted) return false
             if (maxPages !== undefined && pages >= maxPages) return false
             const chunk = remaining.slice(offset, offset + limit)
@@ -108,7 +108,6 @@ async function* iteratePages<TContext, F extends NotificationFields, K extends N
             yield page
             if (!hasMore) return true
         }
-        return true
     }
 
     let cursor = input.cursor
@@ -174,20 +173,25 @@ export async function drainSendNotification<TContext, F extends NotificationFiel
         pages++
         lastCursor = page.nextCursor
         for (const result of page.results) {
-            if (result.status === 'created') {
-                counts.created++
-                if (result.hooks.status === 'failed') counts.hookFailed++
-            } else if (result.status === 'duplicate') {
-                counts.duplicate++
-            } else if (result.status === 'skipped') {
-                counts.skipped++
-            } else if (result.status === 'failed') {
-                counts.failed++
-                failures.push({
-                    userId: result.userId,
-                    code: result.error.code,
-                    message: result.error.message,
-                })
+            switch (result.status) {
+                case 'created':
+                    counts.created++
+                    if (result.hooks.status === 'failed') counts.hookFailed++
+                    break
+                case 'duplicate':
+                    counts.duplicate++
+                    break
+                case 'skipped':
+                    counts.skipped++
+                    break
+                case 'failed':
+                    counts.failed++
+                    failures.push({
+                        userId: result.userId,
+                        code: result.error.code,
+                        message: result.error.message,
+                    })
+                    break
             }
         }
     }

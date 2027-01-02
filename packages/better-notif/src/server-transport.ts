@@ -3,31 +3,31 @@ import { APIError, createAuthMiddleware } from 'better-auth/api'
 
 import { encodeNotificationDates, isNotificationPath, notificationDateHeader } from './transport'
 
-function mutationOutcome(value: unknown): Record<string, unknown> {
-    if (value === null || typeof value !== 'object') return {}
-    if ('results' in value && Array.isArray(value.results)) {
-        const mutationResults = value.results.map((result: Record<string, unknown>) => {
+function mutationOutcome(value: unknown): Record<string, unknown> | undefined {
+    const data: Record<string, unknown> = Object.assign<Record<string, unknown>, unknown>({}, value)
+    if (Array.isArray(data.results)) {
+        const mutationResults = data.results.map((result: Record<string, unknown>) => {
             const { notification: _, ...outcome } = result
             return outcome
         })
         return {
             mutationResults,
-            ...('nextCursor' in value ? { nextCursor: value.nextCursor } : {}),
-            ...('hasMore' in value ? { hasMore: value.hasMore } : {}),
+            ...('nextCursor' in data ? { nextCursor: data.nextCursor } : {}),
+            ...('hasMore' in data ? { hasMore: data.hasMore } : {}),
         }
     }
-    if ('notification' in value && value.notification !== null && typeof value.notification === 'object') {
+    if (data.notification !== null && typeof data.notification === 'object') {
         return {
             mutationResults: [
                 {
-                    ...('id' in value.notification ? { id: value.notification.id } : {}),
-                    status: 'changed' in value && value.changed ? 'updated' : 'unchanged',
-                    ...('hooks' in value ? { hooks: value.hooks } : {}),
+                    ...('id' in data.notification ? { id: data.notification.id } : {}),
+                    status: 'changed' in data && data.changed ? 'updated' : 'unchanged',
+                    ...('hooks' in data ? { hooks: data.hooks } : {}),
                 },
             ],
         }
     }
-    return {}
+    return undefined
 }
 
 export const notificationTransport = {

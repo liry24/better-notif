@@ -28,8 +28,8 @@ export const notificationFilterSchema = z.strictObject({
 })
 export const userTargetSchema = z.strictObject({
     userIds: z.union([ids, z.literal('all')]),
-    ids: ids.optional(),
-    filter: notificationFilterSchema.optional(),
+    ids: z.optional(ids),
+    filter: z.optional(notificationFilterSchema),
     ...page,
 })
 export const ownBatchSchema = z.strictObject({ ids, ...page })
@@ -65,7 +65,10 @@ export interface NotificationBatchResult<F extends NotificationFields = {}, K ex
     hasMore: boolean
 }
 
-function scope(target: Target, model: { filterWhere: (input: unknown) => Where[] }): Where[] {
+function scope(
+    target: Pick<Target, 'userIds' | 'filter'>,
+    model: { filterWhere: (input: unknown) => Where[] },
+): Where[] {
     return [
         ...(target.userIds === 'all'
             ? []
@@ -105,10 +108,7 @@ export async function unreadCount(
     return {
         count: await ctx.adapter.count({
             model: 'notification',
-            where: scope(
-                { ...target, limit: 100, filter: { archived: 'unarchived', ...target.filter, read: 'unread' } },
-                model,
-            ),
+            where: scope({ ...target, filter: { archived: 'unarchived', ...target.filter, read: 'unread' } }, model),
         }),
     }
 }
