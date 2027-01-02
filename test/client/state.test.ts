@@ -615,3 +615,98 @@ it('synchronizes >3s unmounted sign-out and same-user new-session re-login witho
     expect(listAtom.get().data).toBeNull()
     expect(listTags.at(-1)).toBe(JSON.stringify({ tag: 'first' }))
 })
+
+it('does not re-enter pending when disposed during resetPage session sync, suppresses intermediate retry errors, and keeps equal JSON data stable', async () => {
+    const app = await setup()
+    cleanups.push(app.close)
+    const user = await app.user('retry-race-user')
+    await app.auth.api.sendNotification({
+        body: { recipients: [user.id], idempotencyKey: 'rr-1', notification: { type: 'event' } },
+    })
+    const cookie = user.headers.get('cookie') ?? ''
+
+    // 1. Dispose during resetPage() while unmounted session refresh is in flight.
+    let resolveSession: (() => void) | undefined
+    let listRequests = 0
+    const raceClient = createAuthClient({
+        baseURL: 'http://localhost:3000',
+        plugins: [notificationClient()],
+        fetchOptions: {
+            retry: 0,
+            customFetchImpl: async (input, init) => {
+                const request = new Request(input, init)
+                request.headers.set('origin', 'http://localhost:3000')
+                request.headers.set('cookie', cookie)
+                const url = new URL(request.url)
+                if (url.pathname.endsWith('/get-session')) {
+                    await new Promise<void>((resolve) => {
+                        resolveSession = resolve
+                    })
+                } else if (url.pathname.endsWith('/notification/list')) {
+                    listRequests++
+                }
+                return app.auth.handler(request)
+            },
+        },
+        sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+    })
+    const raceView = raceClient.notification.createQuery({ limit: 1 })
+    raceClient.$store.notify('$sessionSignal')
+    const resetPromise = raceView.resetPage()
+    await vi.waitFor(() => expect(resolveSession).toBeDefined())
+    raceView.dispose()
+    expect(raceView.notifications.value.isPending).toBe(false)
+    expect(raceView.unreadCount.value.isPending).toBe(false)
+    resolveSession!()
+    await resetPromise
+    expect(raceView.notifications.value.isPending).toBe(false)
+    expect(raceView.unreadCount.value.isPending).toBe(false)
+    expect(listRequests).toBe(0)
+
+    // 2. Suppress intermediate retry errors until retry attempts are exhausted, and preserve equal JSON data.
+    let countAttempts = 0
+    let failCountUntil = 1
+    const retryClient = createAuthClient({
+        baseURL: 'http://localhost:3000',
+        plugins: [notificationClient()],
+        fetchOptions: {
+            retry: { type: 'linear', attempts: 1, delay: 5 },
+            customFetchImpl: async (input, init) => {
+                const request = new Request(input, init)
+                request.headers.set('origin', 'http://localhost:3000')
+                request.headers.set('cookie', cookie)
+                const url = new URL(request.url)
+                if (url.pathname.endsWith('/notification/unread-count')) {
+                    countAttempts++
+                    if (countAttempts <= failCountUntil) {
+                        return new Response(JSON.stringify({ message: 'Transient error' }), {
+                            status: 503,
+                            headers: { 'content-type': 'application/json' },
+                        })
+                    }
+                }
+                return app.auth.handler(request)
+            },
+        },
+        sessionOptions: { refetchOnWindowFocus: false, refetchInterval: 0 },
+    })
+    const countAtom = retryClient.$store.atoms.unreadNotificationCount as AuthQueryAtom<{ count: number }>
+    const observedErrors: unknown[] = []
+    const unsub = countAtom.subscribe((state) => {
+        if (state.error !== null) observedErrors.push(state.error)
+    })
+    cleanups.push(unsub)
+    await vi.waitFor(() => expect(countAtom.get().data?.count).toBe(1))
+    expect(countAttempts).toBe(2)
+    expect(observedErrors).toHaveLength(0)
+
+    const firstCountData = countAtom.get().data
+    await countAtom.get().refetch()
+    expect(countAtom.get().data).toBe(firstCountData)
+
+    // Exhausting retries surfaces the final error.
+    failCountUntil = countAttempts + 5
+    await countAtom.get().refetch()
+    expect(countAtom.get().error).not.toBeNull()
+    expect(observedErrors).toHaveLength(1)
+})

@@ -1,5 +1,6 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- Atom state callbacks narrow untyped Better Fetch error/data payloads. */
 import type { BetterAuthClientPlugin } from 'better-auth'
+import { isJsonEqual, withEquality } from 'better-auth/client'
 import type { AuthQueryAtom, AuthQueryState } from 'better-auth/client'
 import { atom, onMount } from 'nanostores'
 import type { WritableAtom } from 'nanostores'
@@ -24,6 +25,15 @@ export interface NotificationQuery<F extends NotificationFields = {}, K extends 
 
 const isServer = () => typeof window === 'undefined'
 const defaultSyncBeforeRefetch: SyncBeforeRefetch = () => undefined
+
+function isQueryStateEqual<T>(a: AuthQueryState<T>, b: AuthQueryState<T>): boolean {
+    return (
+        a.isPending === b.isPending &&
+        a.isRefetching === b.isRefetching &&
+        a.error === b.error &&
+        isJsonEqual(a.data, b.data)
+    )
+}
 
 function cloneQuery<F extends NotificationFields>(input: NotificationListQuery<F>): NotificationListQuery<F> {
     return {
@@ -102,15 +112,23 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
                         },
                         onSuccess: (event) => {
                             if (!current()) return
+                            const cur = store.value
+                            const data = isJsonEqual(cur.data, event.data) ? cur.data : (event.data as T)
                             store.set({
-                                ...store.value,
-                                data: event.data as T,
+                                ...cur,
+                                data,
                                 error: null,
                                 isPending: false,
                                 isRefetching: false,
                             })
                         },
                         onError: (event) => {
+                            const req = event.request
+                            if (req) {
+                                const retry = req.retry
+                                const retryAttempts = typeof retry === 'number' ? retry : retry?.attempts
+                                if (retryAttempts && (req.retryAttempt ?? 0) < retryAttempts) return
+                            }
                             if (!current()) return
                             const cur = store.value
                             store.set({
@@ -161,6 +179,7 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
             if (isServer()) return undefined
             let mounted = true
             const mountedCounter = requests.get(path) ?? 0
+            const unlistenEquality = withEquality(store, isQueryStateEqual)
             const unlisten = signal.listen(() => {
                 if (!disposed && store.lc > 0) void runFetch(false)
             })
@@ -172,6 +191,7 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
             return () => {
                 mounted = false
                 unlisten()
+                unlistenEquality()
             }
         })
 
@@ -240,6 +260,7 @@ export function createNotificationQuery<F extends NotificationFields, K extends 
             if (disposed) return
             const ready = syncBeforeRefetch()
             if (ready instanceof Promise && !(await ready)) return
+            if (disposed) return
             cursor = undefined
             settle(getAuthStatus() !== 'unauthenticated')
             await Promise.all([listQuery.runFetch(true), countQuery.runFetch(true)])
