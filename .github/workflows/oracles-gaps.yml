@@ -21,6 +21,7 @@ on:
         paths:
             - 'packages/better-notif/src/**/*.ts'
             - 'test/oracles/**'
+            - 'vitest.oracle.config.ts'
 
 permissions: {}
 concurrency:
@@ -67,16 +68,64 @@ jobs:
                   BASE_SHA: ${{ github.event.pull_request.base.sha }}
                   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
               run: |
-                  owned=$(printf '%s\n' "$OWNED_SOURCES" | sed '/^$/d')
-                  if [ "$EVENT" = pull_request ]; then
-                      # Only the owned sources this pull request changes, one gap check each.
-                      selected=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- 'packages/better-notif/src/' | grep -Fx -f <(printf '%s\n' "$owned") || true)
-                  elif [ -n "$INPUT_SOURCE" ]; then
-                      selected=$(printf '%s\n' "$INPUT_SOURCE" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d')
-                  else
-                      selected=$owned
-                  fi
-                  echo "sources=$(printf '%s\n' "$selected" | sed '/^$/d' | jq -Rsc 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+                  node - <<'EOF' >> "$GITHUB_OUTPUT"
+                  const { execFileSync } = require('node:child_process')
+                  const { existsSync, readFileSync } = require('node:fs')
+
+                  const owned = (process.env.OWNED_SOURCES || '')
+                      .split(/\r?\n/u)
+                      .map((line) => line.trim())
+                      .filter(Boolean)
+                  const ownedSet = new Set(owned)
+                  const slugToSource = new Map(owned.map((src) => [src.replace(/[\/.,]/gu, '-'), src]))
+
+                  let selected
+                  if (process.env.EVENT === 'pull_request') {
+                      const diff = execFileSync(
+                          'git',
+                          ['diff', '--name-only', `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`],
+                          { encoding: 'utf8' },
+                      )
+                      const changed = diff
+                          .split(/\r?\n/u)
+                          .map((line) => line.trim())
+                          .filter(Boolean)
+                      const picked = new Set()
+                      let checkAll = false
+                      for (const file of changed) {
+                          if (ownedSet.has(file)) {
+                              picked.add(file)
+                          } else if (file === 'vitest.oracle.config.ts') {
+                              checkAll = true
+                          } else if (file.startsWith('test/oracles/mutants/')) {
+                              const slug = file.split('/')[3]
+                              const mapped = slug ? slugToSource.get(slug) : undefined
+                              if (mapped) picked.add(mapped)
+                          } else if (file.startsWith('test/oracles/') && file.endsWith('.oracle.test.ts')) {
+                              if (existsSync(file)) {
+                                  const content = readFileSync(file, 'utf8')
+                                  for (const match of content.matchAll(/owns:\s*\[([^\]]*)\]/gsu)) {
+                                      for (const item of match[1].matchAll(/['"]([^'"]+)['"]/gu)) {
+                                          if (ownedSet.has(item[1])) picked.add(item[1])
+                                      }
+                                  }
+                              } else {
+                                  checkAll = true
+                              }
+                          } else if (file.startsWith('test/oracles/')) {
+                              checkAll = true
+                          }
+                      }
+                      selected = checkAll ? owned : [...picked].sort()
+                  } else if (process.env.INPUT_SOURCE) {
+                      selected = process.env.INPUT_SOURCE.split(',')
+                          .map((item) => item.trim())
+                          .filter(Boolean)
+                  } else {
+                      selected = owned
+                  }
+                  process.stdout.write(`sources=${JSON.stringify(selected)}\n`)
+                  EOF
 
     gaps:
         needs: plan

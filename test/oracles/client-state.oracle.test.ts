@@ -16,17 +16,21 @@ must wait only for same-epoch/same-revision replacements, `isRefetching` and req
 `fields`, `cursor`, `type`, `archived`) must remain accurate, and SSR (`typeof window === 'undefined'`) must suppress
 mount listeners/fetches without disabling explicit `refetch()`.
 
-Three independent state machines capture these promises:
+Four independent state machines capture these promises:
 1. `client-query/lifecycle-and-races`: For every environment, auth status, beforeRefetch gate, command sequence,
    and concurrent race, `createNotificationQuery` suppresses SSR mount fetches, avoids redundant store mutations when
    already unauthenticated-settled, preserves `data` on non-401 errors while clearing on 401, transmits exact GET
    query parameters, blocks superseded writes while awaiting `waitReplacement`, and makes `dispose()` idempotent.
-2. `client/session-and-atoms`: For every environment (browser/SSR), session transition (including same-user
+2. `client-query/retry-equality-and-reset-dispose`: For every retry configuration/attempt count, mounted/unmounted
+   JSON equality transition, and `resetPage()` racing with `dispose()` during `beforeRefetch`, `createNotificationQuery`
+   suppresses intermediate retry errors until retries are exhausted, preserves equal JSON data references, aborts
+   no-op state writes only while mounted, and keeps disposed views settled (`isPending: false`) with zero fetches.
+3. `client/session-and-atoms`: For every environment (browser/SSR), session transition (including same-user
    different `session.id`, error states, and undefined session values), mounted/unmounted `$sessionSignal` emission,
    2-stage unmount cleanup, and default/custom view action, `notificationClient` maintains fail-closed `syncBeforeRefetch`,
    coalesced `pendingSync`, accurate `onSet`/`syncCachedAuth` transitions, query override reset vs preservation, active
    view tracking, and exact 6-route `atomListeners`.
-3. `types/narrowing-and-matching`: For every notification schema status, type string (including `'legacy'` and
+4. `types/narrowing-and-matching`: For every notification schema status, type string (including `'legacy'` and
    `Object.prototype` keys), and handler map shape, `isCurrentNotification` and `matchNotification` dispatch
    strictly on `'current'` status and own non-undefined handler keys.
 
@@ -1842,12 +1846,16 @@ oracleProperty<ClientQueryHistory, readonly Entry[]>({
             } catch (error) {
                 observe('crash', toOutcome(error))
             } finally {
-                for (const unsub of unmounts) unsub()
-                unmounts = []
-                if (view) {
-                    epoch.set(epoch.get() + 1)
-                    view.api.dispose()
-                    cleanStores(signal, epoch, view.api.notifications, view.api.unreadCount)
+                try {
+                    for (const unsub of unmounts) unsub()
+                    unmounts = []
+                    if (view) {
+                        epoch.set(epoch.get() + 1)
+                        view.api.dispose()
+                        cleanStores(signal, epoch, view.api.notifications, view.api.unreadCount)
+                    }
+                } catch (error) {
+                    observe('crash', toOutcome(error))
                 }
             }
         })
@@ -1872,6 +1880,438 @@ oracleProperty<ClientQueryHistory, readonly Entry[]>({
                 replaceAt(trace, 'step-0', (v) =>
                     typeof v === 'object' && v !== null
                         ? { ...(v as Record<string, unknown>), listData: 'unexpected-auto-fetch' }
+                        : v,
+                ),
+        },
+    ],
+})
+
+type RetryCaseKind =
+    | 'none'
+    | 'req-no-retry'
+    | 'num-zero'
+    | 'num-omitted'
+    | 'num-mid'
+    | 'num-final'
+    | 'obj-zero'
+    | 'obj-omitted'
+    | 'obj-mid'
+    | 'obj-final'
+
+interface RetryEqualityHistory {
+    readonly retryCase: RetryCaseKind
+    readonly retryStatus: 401 | 503
+    readonly countDelta: 0 | 1
+    readonly disposeDuringResetSync: boolean
+    readonly checkEqualityTransitions: boolean
+}
+
+const RETRY_EQUALITY_STATES = [
+    'retry-suppressed',
+    'retry-surfaced',
+    'stable-json-ref',
+    'mounted-equality-gate',
+    'reset-dispose-race',
+] as const
+
+type RetryEqualityState = (typeof RETRY_EQUALITY_STATES)[number]
+
+function retrySuppressedByModel(kind: RetryCaseKind): boolean {
+    return kind === 'num-omitted' || kind === 'num-mid' || kind === 'obj-omitted' || kind === 'obj-mid'
+}
+
+const retryEqualityArb: Arbitrary<RetryEqualityHistory> = fc.record({
+    retryCase: fc.constantFrom<RetryCaseKind>(
+        'none',
+        'req-no-retry',
+        'num-zero',
+        'num-omitted',
+        'num-mid',
+        'num-final',
+        'obj-zero',
+        'obj-omitted',
+        'obj-mid',
+        'obj-final',
+    ),
+    retryStatus: fc.constantFrom<401 | 503>(401, 503),
+    countDelta: fc.constantFrom<0 | 1>(0, 1),
+    disposeDuringResetSync: fc.boolean(),
+    checkEqualityTransitions: fc.boolean(),
+})
+
+function reachRetryEquality(h: RetryEqualityHistory): readonly RetryEqualityState[] {
+    const out = new Set<RetryEqualityState>()
+    out.add(retrySuppressedByModel(h.retryCase) ? 'retry-suppressed' : 'retry-surfaced')
+    if (h.countDelta === 0) out.add('stable-json-ref')
+    if (h.checkEqualityTransitions) out.add('mounted-equality-gate')
+    if (h.disposeDuringResetSync) out.add('reset-dispose-race')
+    return [...out]
+}
+
+function modelRetryEquality(h: RetryEqualityHistory): readonly Entry[] {
+    const entries: Entry[] = []
+    const suppressed = retrySuppressedByModel(h.retryCase)
+    entries.push([
+        'retry',
+        {
+            suppressed,
+            error: suppressed ? null : `http-${String(h.retryStatus)}`,
+            dataCount: suppressed ? 1 : h.retryStatus === 401 ? null : 1,
+            isPending: false,
+            isRefetching: suppressed,
+        },
+    ])
+    entries.push([
+        'stable-unmounted',
+        {
+            preservedDataRef: h.countDelta === 0,
+            count: 1 + h.countDelta,
+        },
+    ])
+    if (h.checkEqualityTransitions) {
+        entries.push([
+            'equality',
+            {
+                clearNoopEmits: 0,
+                clearNoopSameStateObj: true,
+                pendingChangeEmits: 1,
+                refetchingChangeEmits: 1,
+                sameDataStableRef: true,
+                sameDataEmits: 0,
+                dataChangeEmits: 1,
+                sameErrorEmits: 0,
+                errorChangeEmits: 1,
+                unmountedSetReplacedObj: true,
+            },
+        ])
+    }
+    if (h.disposeDuringResetSync) {
+        entries.push([
+            'reset-dispose',
+            {
+                listPendingAfterDispose: false,
+                countPendingAfterDispose: false,
+                listPendingAfterResolve: false,
+                countPendingAfterResolve: false,
+                fetchesAfterDispose: 0,
+            },
+        ])
+    }
+    return entries
+}
+
+function makeRequestMeta(
+    kind: RetryCaseKind,
+): { retry?: number | { attempts?: number }; retryAttempt?: number } | undefined {
+    if (kind === 'none') return undefined
+    if (kind === 'req-no-retry') return {}
+    if (kind === 'num-zero') return { retry: 0 }
+    if (kind === 'num-omitted') return { retry: 2 }
+    if (kind === 'num-mid') return { retry: 2, retryAttempt: 1 }
+    if (kind === 'num-final') return { retry: 2, retryAttempt: 2 }
+    if (kind === 'obj-zero') return { retry: { attempts: 0 }, retryAttempt: 0 }
+    if (kind === 'obj-omitted') return { retry: { attempts: 2 } }
+    if (kind === 'obj-mid') return { retry: { attempts: 2 }, retryAttempt: 1 }
+    return { retry: { attempts: 2 }, retryAttempt: 2 }
+}
+
+oracleProperty<RetryEqualityHistory, readonly Entry[]>({
+    id: 'client-query/retry-equality-and-reset-dispose',
+    owns: ['packages/better-notif/src/client-query.ts'],
+    work: { ratio: 1 },
+    law: {
+        statement:
+            'For every retry configuration and attempt counter, mounted or unmounted equal-JSON transition, and resetPage() interrupted by dispose() during beforeRefetch, createNotificationQuery suppresses intermediate retry errors, preserves equal JSON data references, aborts redundant state updates only while mounted, and never re-enters pending or fetches after concurrent disposal.',
+        authority: 'packages/better-notif/src/client-query.ts and test/client/state.test.ts.',
+        limits: 'Drives createNotificationQuery with scripted $fetch retry contexts, nanostores listeners, and deferred beforeRefetch gates.',
+    },
+    histories: {
+        arbitrary: retryEqualityArb,
+        runs: 60,
+        fixedSeeds: SEEDS,
+        states: RETRY_EQUALITY_STATES,
+        constructed: [
+            {
+                name: 'retry-suppressed-equality-and-reset-dispose',
+                enters: ['retry-suppressed', 'stable-json-ref', 'mounted-equality-gate', 'reset-dispose-race'],
+                build: (): RetryEqualityHistory => ({
+                    retryCase: 'obj-omitted',
+                    retryStatus: 503,
+                    countDelta: 0,
+                    disposeDuringResetSync: true,
+                    checkEqualityTransitions: true,
+                }),
+            },
+            {
+                name: 'retry-exhausted-final-attempt',
+                enters: ['retry-surfaced', 'mounted-equality-gate', 'reset-dispose-race'],
+                build: (): RetryEqualityHistory => ({
+                    retryCase: 'num-final',
+                    retryStatus: 401,
+                    countDelta: 1,
+                    disposeDuringResetSync: true,
+                    checkEqualityTransitions: true,
+                }),
+            },
+        ],
+    },
+    reached: reachRetryEquality,
+    model: modelRetryEquality,
+    driver: async (h, observe) => {
+        await withWindow('browser', async () => {
+            interface RetryFetchOpts {
+                onRequest?: () => void
+                onSuccess?: (ev: { data: unknown }) => void
+                onError?: (ev: {
+                    error: { status: number }
+                    request?: { retry?: number | { attempts?: number }; retryAttempt?: number }
+                }) => void
+            }
+
+            try {
+                // 1. Retry suppression & unmounted JSON data stability.
+                const signal1 = atom(false)
+                const epoch1 = atom(0)
+                let mode1: 'seed' | 'retry-err' | 'next-count' = 'seed'
+                const fetch1 = (async (_path: string, opts?: RetryFetchOpts) => {
+                    opts?.onRequest?.()
+                    if (mode1 === 'seed') {
+                        opts?.onSuccess?.({ data: { count: 1 } })
+                        return
+                    }
+                    if (mode1 === 'retry-err') {
+                        const req = makeRequestMeta(h.retryCase)
+                        opts?.onError?.(
+                            req === undefined
+                                ? { error: { status: h.retryStatus } }
+                                : { error: { status: h.retryStatus }, request: req },
+                        )
+                        return
+                    }
+                    opts?.onSuccess?.({ data: { count: 1 + h.countDelta } })
+                }) as unknown as ClientFetch
+                const view1 = createNotificationQuery(
+                    fetch1,
+                    signal1,
+                    epoch1,
+                    {},
+                    () => {},
+                    () => 'authenticated',
+                )
+                try {
+                    await awaitBoundedOrThrow(view1.api.unreadCount.value.refetch())
+                    mode1 = 'retry-err'
+                    await awaitBoundedOrThrow(view1.api.unreadCount.value.refetch())
+                    const afterRetry = view1.api.unreadCount.value
+                    observe('retry', {
+                        suppressed: afterRetry.error === null,
+                        error: readErrorTag(afterRetry.error),
+                        dataCount: afterRetry.data?.count ?? null,
+                        isPending: afterRetry.isPending,
+                        isRefetching: afterRetry.isRefetching,
+                    })
+
+                    mode1 = 'seed'
+                    await awaitBoundedOrThrow(view1.api.unreadCount.value.refetch())
+                    const seededRef = view1.api.unreadCount.value.data
+                    mode1 = 'next-count'
+                    await awaitBoundedOrThrow(view1.api.unreadCount.value.refetch())
+                    observe('stable-unmounted', {
+                        preservedDataRef: view1.api.unreadCount.value.data === seededRef,
+                        count: view1.api.unreadCount.value.data?.count ?? null,
+                    })
+                } finally {
+                    view1.api.dispose()
+                    cleanStores(signal1, epoch1, view1.api.notifications, view1.api.unreadCount)
+                }
+
+                // 2. Mounted equality gate and unmount cleanup.
+                if (h.checkEqualityTransitions) {
+                    const signal2 = atom(false)
+                    const epoch2 = atom(0)
+                    let stepMode: 'idle' | 'req-only' | 'data-1' | 'data-2' | 'err-a' | 'err-b' = 'idle'
+                    const errA = { status: 503 }
+                    const errB = { status: 500 }
+                    const fetch2 = (async (_path: string, opts?: RetryFetchOpts) => {
+                        if (stepMode === 'req-only') {
+                            opts?.onRequest?.()
+                            return
+                        }
+                        if (stepMode === 'data-1') {
+                            opts?.onSuccess?.({ data: { count: 1 } })
+                            return
+                        }
+                        if (stepMode === 'data-2') {
+                            opts?.onSuccess?.({ data: { count: 2 } })
+                            return
+                        }
+                        if (stepMode === 'err-a') {
+                            opts?.onError?.({ error: errA })
+                            return
+                        }
+                        if (stepMode === 'err-b') {
+                            opts?.onError?.({ error: errB })
+                        }
+                    }) as unknown as ClientFetch
+                    const view2 = createNotificationQuery(
+                        fetch2,
+                        signal2,
+                        epoch2,
+                        {},
+                        () => {},
+                        () => 'unauthenticated',
+                    )
+                    let unsub: (() => void) | undefined
+                    try {
+                        let emits = 0
+                        unsub = view2.api.unreadCount.listen(() => {
+                            emits++
+                        })
+                        await Promise.resolve()
+                        await Promise.resolve()
+
+                        // Identical settled state while mounted -> aborted by withEquality.
+                        emits = 0
+                        const objBeforeClear = view2.api.unreadCount.value
+                        view2.clear()
+                        const clearNoopEmits = emits
+                        const clearNoopSameStateObj = view2.api.unreadCount.value === objBeforeClear
+
+                        // Only isPending changes (false -> true).
+                        emits = 0
+                        view2.reset()
+                        const pendingChangeEmits = emits
+
+                        // Authenticate and seed data = { count: 1 } with isPending=false, isRefetching=false.
+                        view2.bindAuth(() => 'authenticated')
+                        stepMode = 'data-1'
+                        await awaitBoundedOrThrow(view2.api.unreadCount.value.refetch())
+
+                        // Only isRefetching changes (false -> true via onRequest without completing).
+                        emits = 0
+                        stepMode = 'req-only'
+                        await awaitBoundedOrThrow(view2.api.unreadCount.value.refetch())
+                        const refetchingChangeEmits = emits
+
+                        // Re-seed data = { count: 1 } cleanly, then refetch identical JSON without onRequest.
+                        stepMode = 'data-1'
+                        await awaitBoundedOrThrow(view2.api.unreadCount.value.refetch())
+                        const stableRef = view2.api.unreadCount.value.data
+                        emits = 0
+                        await awaitBoundedOrThrow(view2.api.unreadCount.value.refetch())
+                        const sameDataStableRef = view2.api.unreadCount.value.data === stableRef
+                        const sameDataEmits = emits
+
+                        // Only data changes ({ count: 1 } -> { count: 2 }).
+                        emits = 0
+                        stepMode = 'data-2'
+                        await awaitBoundedOrThrow(view2.api.unreadCount.value.refetch())
+                        const dataChangeEmits = emits
+
+                        // Error identical reference vs changed error reference (only error changes).
+                        stepMode = 'err-a'
+                        await awaitBoundedOrThrow(view2.api.unreadCount.value.refetch())
+                        emits = 0
+                        await awaitBoundedOrThrow(view2.api.unreadCount.value.refetch())
+                        const sameErrorEmits = emits
+                        emits = 0
+                        stepMode = 'err-b'
+                        await awaitBoundedOrThrow(view2.api.unreadCount.value.refetch())
+                        const errorChangeEmits = emits
+
+                        // Unmount -> unlistenEquality() runs, so identical clear() replaces the state object.
+                        unsub()
+                        unsub = undefined
+                        vi.advanceTimersByTime(1100)
+                        view2.clear()
+                        const unmountedObjBefore = view2.api.unreadCount.value
+                        view2.clear()
+                        const unmountedSetReplacedObj = view2.api.unreadCount.value !== unmountedObjBefore
+
+                        observe('equality', {
+                            clearNoopEmits,
+                            clearNoopSameStateObj,
+                            pendingChangeEmits,
+                            refetchingChangeEmits,
+                            sameDataStableRef,
+                            sameDataEmits,
+                            dataChangeEmits,
+                            sameErrorEmits,
+                            errorChangeEmits,
+                            unmountedSetReplacedObj,
+                        })
+                    } finally {
+                        unsub?.()
+                        view2.api.dispose()
+                        cleanStores(signal2, epoch2, view2.api.notifications, view2.api.unreadCount)
+                    }
+                }
+
+                // 3. Dispose racing with resetPage() during pending beforeRefetch sync.
+                if (h.disposeDuringResetSync) {
+                    const signal3 = atom(false)
+                    const epoch3 = atom(0)
+                    let fetchesAfterDispose = 0
+                    let resolveSync: ((value: boolean) => void) | undefined
+                    const syncPromise = new Promise<boolean>((resolve) => {
+                        resolveSync = resolve
+                    })
+                    const fetch3 = (async () => {
+                        fetchesAfterDispose++
+                    }) as unknown as ClientFetch
+                    const view3 = createNotificationQuery(
+                        fetch3,
+                        signal3,
+                        epoch3,
+                        {},
+                        () => {},
+                        () => 'authenticated',
+                        () => syncPromise,
+                    )
+                    try {
+                        const pendingReset = view3.api.resetPage()
+                        view3.api.dispose()
+                        const listPendingAfterDispose = view3.api.notifications.value.isPending
+                        const countPendingAfterDispose = view3.api.unreadCount.value.isPending
+                        resolveSync!(true)
+                        await awaitBoundedOrThrow(pendingReset)
+                        observe('reset-dispose', {
+                            listPendingAfterDispose,
+                            countPendingAfterDispose,
+                            listPendingAfterResolve: view3.api.notifications.value.isPending,
+                            countPendingAfterResolve: view3.api.unreadCount.value.isPending,
+                            fetchesAfterDispose,
+                        })
+                    } finally {
+                        view3.api.dispose()
+                        cleanStores(signal3, epoch3, view3.api.notifications, view3.api.unreadCount)
+                    }
+                }
+            } catch (error) {
+                observe('crash', toOutcome(error))
+            }
+        })
+    },
+    check: (_history, observations, expected) =>
+        compareTrace('client-query/retry-equality-and-reset-dispose', observations, expected),
+    calibrations: [
+        {
+            name: 'expose-intermediate-retry-error-bug',
+            law: 'client-query/retry-equality-and-reset-dispose',
+            history: { constructed: 'retry-suppressed-equality-and-reset-dispose' },
+            corrupt: (trace) =>
+                replaceAt(trace, 'retry', (v) =>
+                    typeof v === 'object' && v !== null ? { ...(v as Record<string, unknown>), suppressed: false } : v,
+                ),
+        },
+        {
+            name: 'reset-page-resurrect-pending-after-dispose-bug',
+            law: 'client-query/retry-equality-and-reset-dispose',
+            history: { constructed: 'retry-suppressed-equality-and-reset-dispose' },
+            corrupt: (trace) =>
+                replaceAt(trace, 'reset-dispose', (v) =>
+                    typeof v === 'object' && v !== null
+                        ? { ...(v as Record<string, unknown>), listPendingAfterResolve: true }
                         : v,
                 ),
         },
